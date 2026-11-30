@@ -8,6 +8,31 @@
   gap: 12px;
 }
 .lan-management { margin-block: 28px; min-width: 0; }
+.lan-rule-tools { margin-bottom: 16px; }
+.lan-broadcast { margin-block: 24px; }
+.lan-broadcast-results { list-style: none; margin: 16px 0 0; padding: 0; }
+.lan-broadcast-results li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px; padding-block: 6px; border-bottom: 1px solid var(--border, #364053); overflow-wrap: anywhere; }
+.lan-broadcast-results .lan-error { color: #ff9090; }
+.lan-subscriptions-dialog {
+  width: min(780px, calc(100vw - 64px));
+  max-height: min(82vh, 840px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  box-sizing: border-box;
+  margin: auto;
+  padding: 24px;
+  border: 1px solid var(--border, #364053);
+  border-radius: 18px;
+  color: inherit;
+  background: var(--surface, #141923);
+}
+.lan-subscriptions-dialog::backdrop { background: rgb(5 8 16 / 75%); }
+.lan-subscriptions-dialog .lan-heading { align-items: center; justify-content: space-between; }
+.lan-subscriptions-dialog h3, .lan-subscriptions-dialog p { margin-block: 8px; }
+.lan-subscriptions-dialog form, .lan-subscriptions-dialog form fieldset { width: 100%; }
+.lan-subscriptions-dialog legend { font-weight: 650; margin-bottom: 8px; }
+.lan-subscriptions-dialog .lan-subscription { border-top: 1px solid var(--border, #364053); padding-block: 14px; overflow-wrap: anywhere; }
+.lan-subscriptions-dialog .lan-subscription details { border: 0; padding-bottom: 0; }
 .lan-management fieldset { border: 0; padding: 0; margin-block: 16px; min-width: 0; }
 .lan-management h4 { margin-block: 28px 16px; }
 .lan-management details { padding-block: 12px; border-bottom: 1px solid var(--border, #333844); }

@@ -123,6 +123,43 @@ pub fn parse(text: &str) -> Result<rules::Import, String> {
         warnings: vec![],
     })
 }
+/// Prepare a rules-only LAN write against the selected peer's snapshot.
+/// Keep group IDs and membership intact when adding rules to an existing set.
+pub fn prepare_lan_import(existing: Vec<RuleGroup>, text: &str) -> Result<rules::Import, String> {
+    let mut incoming = parse(text.trim_start_matches('\u{feff}'))?;
+    let mut known = BTreeMap::new();
+    let mut groups = existing;
+    for group in &groups {
+        for rule in &group.rules {
+            known.entry(rules::key(rule)?).or_insert((
+                group.route.clone(), group.enabled, rule.no_resolve,
+            ));
+        }
+    }
+    for mut group in incoming.groups {
+        let mut additions = Vec::new();
+        for rule in group.rules {
+            let rule = rules::normalize(&rule)?;
+            let key = rules::key(&rule)?;
+            let state = (group.route.clone(), group.enabled, rule.no_resolve);
+            if let Some(old) = known.get(&key) {
+                if *old != state {
+                    return Err(format!("Конфликт правила {}. Проверьте маршрут и параметры в YAML или выберите замену списка.", rule.value));
+                }
+            } else {
+                known.insert(key, state);
+                additions.push(rule);
+            }
+        }
+        if !additions.is_empty() {
+            group.rules = additions;
+            groups.push(group);
+        }
+    }
+    incoming.groups = groups;
+    Ok(incoming)
+}
+
 pub fn export(settings: &Settings) -> Result<String, String> {
     let mut entries = vec![];
     let mut seen = std::collections::BTreeSet::new();
@@ -265,6 +302,21 @@ pub fn preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lan_import_adds_to_the_peer_and_preserves_existing_groups() {
+        let mut original = parse("rules: ['DOMAIN,a.example,VPN','DOMAIN,b.example,VPN']").unwrap().groups;
+        original[0].name = "Office".into();
+        let base = serde_json::to_value(&original).unwrap();
+        let text = "\u{feff}rules: ['DOMAIN,a.example,VPN','DOMAIN,c.example,DIRECT','MATCH,VPN']";
+        let merged = prepare_lan_import(original.clone(), text).unwrap();
+        assert_eq!(serde_json::to_value(&merged.groups[..original.len()]).unwrap(), base);
+        assert_eq!(merged.groups.len(), original.len() + 1);
+        assert_eq!(merged.default_route, Some(Route::Proxy));
+        assert_eq!(prepare_lan_import(merged.groups.clone(), text).unwrap().groups.len(), merged.groups.len());
+        assert!(prepare_lan_import(original, "rules: ['DOMAIN,a.example,DIRECT']").is_err());
+        assert!(prepare_lan_import(vec![], "version: 1\ndefault-route: direct\nrules: [{domain: b.example, route: block}]").is_ok());
+        assert!(prepare_lan_import(vec![], "rules: [broken").is_err());
+    }
     #[test]
     fn portable_round_trip() {
         let mut s = Settings::default();

@@ -530,6 +530,12 @@ impl App {
                     .filter_map(|p| p.file_name().map(|v| v.to_string_lossy().to_string()))
                     .collect::<Vec<_>>()))
             }
+            "rules_prepare_remote" => {
+                let groups = serde_json::from_value(p["groups"].clone())
+                    .map_err(|_| "Некорректные правила выбранного ПК")?;
+                let result = portable::prepare_lan_import(groups, p["text"].as_str().ok_or("Нет YAML")?)?;
+                return Ok(json!({"groups": result.groups, "defaultRoute": result.default_route, "warnings": result.warnings}));
+            }
             "rules_preview" | "rules_apply" => {
                 let imported = portable::parse(p["text"].as_str().ok_or("Нет YAML")?)?;
                 let replace = p["replace"].as_bool().unwrap_or(false);
@@ -1188,6 +1194,9 @@ fn remote_management(app: &tauri::AppHandle, request: &Value) -> Result<Value,St
             let groups:Vec<model::RuleGroup>=serde_json::from_value(request["payload"]["groups"].clone()).map_err(|_|"Некорректный список правил")?;
             if groups.len()>512 || groups.iter().map(|g|g.rules.len()).sum::<usize>()>20000 {return Err("Слишком много правил".into());}
             let mut settings=snapshot.settings.clone();settings.groups=groups;
+            if let Some(route) = request["payload"].get("defaultRoute") {
+                settings.default_route = serde_json::from_value(route.clone()).map_err(|_| "Некорректный маршрут по умолчанию")?;
+            }
             ("save",json!({"revision":revision,"settings":settings}))
         } else {
             let action=match operation {
@@ -1206,7 +1215,8 @@ fn remote_management(app: &tauri::AppHandle, request: &Value) -> Result<Value,St
     }
     let published=app.state::<published_state::PublishedState>().get();
     Ok(json!({"revision":published["revision"],"status":published["status"],
-        "groups":published["settings"]["groups"],"subscriptions":published["settings"]["subscriptions"]}))
+        "groups":published["settings"]["groups"],"defaultRoute":published["settings"]["defaultRoute"],
+        "subscriptions":published["settings"]["subscriptions"]}))
 }
 fn persist_window_hidden(app:&tauri::AppHandle,hidden:bool) {
     let visibility=app.state::<WindowVisibility>().0.clone();

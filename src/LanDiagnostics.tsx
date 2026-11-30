@@ -3,6 +3,7 @@ import { download, request } from "./api";
 import "./lan-diagnostics.css";
 import { collectAndDownload } from "./lanCapture";
 import { LanManagement } from "./LanManagement";
+import { LanRulesBroadcast } from "./LanRulesBroadcast";
 
 type Peer = {
   id: string;
@@ -357,6 +358,8 @@ export function LanDiagnostics() {
           Не удалось включить обнаружение: {state.discoveryError}
         </p>
       )}
+      {state && <LanRulesBroadcast key={token} token={token}
+        local={{ id: state.id, name: state.name || "Этот ПК", address: "Этот ПК" }} saved={state.peers} discovered={discovered} />}
       <div className="lan-heading">
         <h3>Найдены в сети</h3>
         <button disabled={discovering} onClick={() => void discover()}>
