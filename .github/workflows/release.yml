@@ -12,12 +12,15 @@ concurrency:
   group: atlas-release-main
   cancel-in-progress: false
 permissions:
-  contents: write
+  contents: read
   actions: read
 jobs:
   release-readiness:
     uses: ./.github/workflows/updater-readiness.yml
   publish-windows:
+    permissions:
+      contents: write
+      actions: read
     needs:
       - release-readiness
       - release-acceptance
@@ -30,13 +33,15 @@ jobs:
       CARGO_INCREMENTAL: "0"
       RUST_TEST_THREADS: 1
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: Atlas-Windows-x64-${{ github.run_id }}
           path: artifacts/release
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22.23.3
           cache: npm
@@ -70,7 +75,7 @@ jobs:
           ./scripts/publish-verified-update.ps1 -Installer $installer
       - name: Preserve generated installer and dependency evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: atlas-update-build-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -80,7 +85,9 @@ jobs:
     needs: release-readiness
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.confirmation == format('Publish Atlas {0}', needs.release-readiness.outputs.version))
     uses: ./.github/workflows/connected-upgrade.yml
-    secrets: inherit
+    secrets:
+      updater_key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      updater_password: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
   release-backend:
     needs: release-readiness
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.confirmation == format('Publish Atlas {0}', needs.release-readiness.outputs.version))

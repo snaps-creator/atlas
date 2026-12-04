@@ -1,9 +1,15 @@
 {
-  "originalSha256": "15C2D007954AC53BA69B80EC91242786B3C0B71D52649165B4CA1D5CC96EF8F1",
-  "version": "26.3.27",
+  "originalSha256": "39BB2E7ECB68ED023EDFA9E6049EFAB78EAF7B390DC55FC2C736D2BBF712CCB3",
+  "version": "26.3.27-atlas.2",
   "geoipSha256": "744C97B74C52BAE2AC8664FEF6AC481D7765CB8432A0DF54F0368A88B9B4A354",
-  "source": "https://github.com/XTLS/Xray-core/releases/download/v26.3.27/Xray-windows-64.zip",
-  "brandedSha256": "3FBD37428BB6676F02D02F23B2AD0F28386D85465AA172F8CBF128F6D0DE5103",
-  "archiveSha256": "sha256:d004c39288ce9ada487c6f398c7c545f7d749e44bdfdd59dbc9f865afba4e1ad",
-  "geositeSha256": "ADF92DE0CFC70E458B399F04C5F912BF42D115ED7E37281B30E2F1C68605E4E9"
+  "source": "https://github.com/XTLS/Xray-core/archive/refs/tags/v26.3.27.zip",
+  "brandedSha256": "99A4DAD528CA1CBED4F0B453E7C71BA55B98D6B5E547D316E5C4D199464E36EF",
+  "archiveSha256": "sha256:9cad7fafde9705383cea42e809d1e5db366258c441ce9e4e75849bfb7ba01819",
+  "geositeSha256": "ADF92DE0CFC70E458B399F04C5F912BF42D115ED7E37281B30E2F1C68605E4E9",
+  "upstreamCommit": "d2758a023cd7f4174a5a5fa4ff66e487d4342ba0",
+  "upstreamSecurityFix": "64fada32b5b9e6ae064a038fa0e4e2b766499bd5",
+  "backportSha256": "620e6a5ae577ea276cada2d7934e61d6c659dfce249d876a650fcd0384976227",
+  "goToolchain": "go1.26.11",
+  "binaryProvenance": "Local Windows source build with upstream TLS backport and pinned dependency updates",
+  "dependencyPatchSha256": "e261b54aedfa0a57c40efdcff70b063c955059caee1ee7a24a656da5f18c4a02"
 }

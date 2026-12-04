@@ -52,7 +52,9 @@ fn compare_bounded_policies_on_silent_and_responding_nodes() {
                     let slow=delay && index%12==4;
                     let blocked=delay && (index%12<4 || (slow && timeout<80));
                     if delay {let count=active.fetch_add(1,Ordering::SeqCst)+1;maximum.fetch_max(count,Ordering::SeqCst);std::thread::sleep(Duration::from_millis(if blocked {timeout}else if slow {80}else{3}));}
-                    let body=if delay {json!({"delay":51})}else {
+                    let body=if delay {json!({"delay":51})}else if let Some(name)=url.path().strip_prefix("/proxies/") {
+                        json!({"name":name,"type":"Socks5","extra":{format!("{}?atlas_probe=1",latency::DISPLAY_URL):{"alive":true}}})
+                    } else {
                         let proxies:serde_json::Map<_,_>=(0..96).map(|i|(format!("n{i:03}"),json!({"type":"Socks5","alive":false,"extra":{format!("{}?atlas_probe=1",latency::DISPLAY_URL):{"alive":true}}}))).collect();
                         json!({"proxies":proxies})
                     }.to_string();

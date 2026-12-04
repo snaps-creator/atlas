@@ -50,10 +50,10 @@ pub(crate) fn start(shared: Shared, reads: ReadState, stop: Arc<AtomicBool>, don
             let mut refreshing=false;
             if matches!(snapshot.status.as_str(),"Connected"|"ProtectedPause") {
                 if let Ok(state)=snapshot.client.recovery_command("recovery_status",serde_json::Value::Null) {
-                    refreshing=state["phase"]=="REFRESHING_SUBSCRIPTIONS";
+                    refreshing=state["refreshTicket"].is_string();
                     let id=state["operationId"].as_str().map(str::to_owned);
                     let ticket=state["refreshTicket"].as_str().map(str::to_owned);
-                    if state["phase"]=="REFRESHING_SUBSCRIPTIONS" && ticket.is_some() && ticket!=recovery_operation
+                    if refreshing && ticket!=recovery_operation
                         && in_flight.is_empty() && !recovery_busy.swap(true,Ordering::SeqCst) {
                         recovery_operation=ticket.clone();
                         let (shared,reads,stop,busy)=(shared.clone(),reads.clone(),stop.clone(),recovery_busy.clone());
@@ -176,7 +176,7 @@ fn refresh_recovery(shared: &Shared, reads: &ReadState, stop: &AtomicBool, opera
     if let Ok(mut app)=shared.lock() {
         if stop.load(Ordering::SeqCst) {return;}
         let current=before.client.recovery_command("recovery_status",serde_json::Value::Null).unwrap_or_default();
-        if app.revision!=before.revision || current["refreshTicket"]!=operation || current["phase"]!="REFRESHING_SUBSCRIPTIONS" {
+        if app.revision!=before.revision || current["refreshTicket"]!=operation {
             all_ok=false;
         } else if changed {
             model::repository::reconcile_references(&app.settings,&mut next);

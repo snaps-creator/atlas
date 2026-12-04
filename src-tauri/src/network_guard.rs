@@ -126,6 +126,28 @@ fn owns_current_tun(luid: u64) -> bool {
     }
 }
 
+/// Identify the actual Windows route using the probe socket's chosen IPv4 source.
+/// The service records the interface LUID and GUID when it installs the guard.
+pub(crate) fn probe_ipv4_uses_owned_tun(source: std::net::Ipv4Addr, destination: std::net::Ipv4Addr) -> Option<bool> {
+    use windows_sys::Win32::{NetworkManagement::IpHelper::GetBestRoute2, Networking::WinSock::{AF_INET, SOCKADDR_INET}};
+    let address = |ip: std::net::Ipv4Addr| unsafe {
+        let mut value: SOCKADDR_INET = std::mem::zeroed();
+        value.Ipv4.sin_family = AF_INET;
+        value.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
+        value
+    };
+    unsafe {
+        let mut route = std::mem::zeroed();
+        let mut selected: SOCKADDR_INET = std::mem::zeroed();
+        if GetBestRoute2(ptr::null(), 0, &address(source), &address(destination), 0, &mut route, &mut selected) != 0
+            || selected.si_family != AF_INET || selected.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes() != source.octets() {
+            return None;
+        }
+        recorded_tun()?;
+        Some(owns_current_tun(route.InterfaceLuid.Value))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct TunProbe {
     alias_luid: Option<u64>,
@@ -544,6 +566,8 @@ impl Guard {
         Ok(())
     }
     fn policy(&self, core: &Path, tun_ready: bool) -> Result<(), String> {
+        // One guard owns one BFE session. Serialize grant, pause and ownership updates.
+        let mut owned = self.owned_tun.lock().map_err(|_| "Не удалось проверить идентификатор TUN")?;
         let e = &self.engine;
         unsafe {
             let mut luid: NET_LUID_LH = std::mem::zeroed();
@@ -556,8 +580,7 @@ impl Guard {
                 let mut guid: GUID = std::mem::zeroed();
                 checked(ConvertInterfaceLuidToGuid(&luid, &mut guid), "GUID Atlas-TUN не найден")?;
                 tun_instance = Some((luid.Value, guid_value(guid)));
-                if self.owned_tun.lock().map_err(|_| "Не удалось проверить идентификатор TUN")?
-                    .is_some_and(|owned| Some(owned) != tun_instance) {
+                if owned.is_some_and(|previous| Some(previous) != tun_instance) {
                     return Err("Идентификатор Atlas-TUN изменился: запрещено привязывать защиту к неподтверждённому интерфейсу".into());
                 }
             }
@@ -687,6 +710,21 @@ impl Guard {
                         std::slice::from_mut(&mut condition),
                     )?;
                 }
+                if let Some(identity) = tun_instance {
+                    // The durable value records ownership of a verified adapter, not a policy grant.
+                    // A failed write must leave the previously committed filters in force.
+                    if verified_wintun_driver(&luid) != Some(true) {
+                        return Err("Драйвер созданного Atlas-TUN не подтверждён".into());
+                    }
+                    record_owned_tun(identity)?;
+                    let mut current: NET_LUID_LH = std::mem::zeroed();
+                    checked(ConvertInterfaceAliasToLuid(wide("Atlas-TUN").as_ptr(), &mut current), "Повторная проверка Atlas-TUN")?;
+                    let mut current_guid: GUID = std::mem::zeroed();
+                    checked(ConvertInterfaceLuidToGuid(&current, &mut current_guid), "Повторная проверка GUID Atlas-TUN")?;
+                    if (current.Value, guid_value(current_guid)) != identity {
+                        return Err("Atlas-TUN изменился во время подготовки защиты".into());
+                    }
+                }
                 checked(FwpmTransactionCommit0(e.0), "завершение транзакции")
             })();
             if outcome.is_err() {
@@ -695,12 +733,7 @@ impl Guard {
             FwpmFreeMemory0(&mut app_id as *mut _ as *mut _);
             if !xray_app_id.is_null() {FwpmFreeMemory0(&mut xray_app_id as *mut _ as *mut _);}
             if outcome.is_ok() && tun_ready {
-                if let Some(identity) = tun_instance {
-                    let probe = tun_probe();
-                    if !probe.verified_wintun { return Err("Драйвер созданного Atlas-TUN не подтверждён".into()); }
-                    record_owned_tun(identity)?;
-                }
-                *self.owned_tun.lock().map_err(|_| "Не удалось записать идентификатор TUN")? = tun_instance;
+                *owned = tun_instance;
             }
             outcome
         }

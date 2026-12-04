@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "version": "3.3.2",
+  "version": "4.0.1",
   "requiredChecks": [
     "frontend",
     "verificationContracts",

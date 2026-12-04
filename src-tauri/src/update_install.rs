@@ -16,6 +16,11 @@ fn event(stage:&str,message:Option<&str>){
     let _=writeln!(std::io::stdout(),"{}",serde_json::json!({"stage":stage,"message":message}));
     let _=std::io::stdout().flush();
 }
+fn download_progress(percent:u8) {
+    let mut output = std::io::stdout().lock();
+    let _ = writeln!(output, "{}", serde_json::json!({"stage":"downloading","percent":percent}));
+    let _ = output.flush();
+}
 async fn metadata(client:&reqwest::Client,url:&str,limit:usize)->Result<Vec<u8>,String>{
     let mut response=client.get(url).timeout(Duration::from_secs(30)).send().await.map_err(|_|"Update metadata is unavailable")?;
     if !response.status().is_success(){return Err(format!("Update metadata HTTP {}",response.status().as_u16()));}
@@ -72,7 +77,7 @@ pub fn run(version:&str)->Result<(),String>{
         }
         let installer=root.join("Atlas-Setup.exe");
         let asset=crate::update_download::Asset{url:manifest.url.clone(),size:manifest.size,sha256:manifest.sha256.clone()};
-        rt.block_on(crate::update_download::download(&asset,&installer,&AtomicBool::new(false),&AtomicU64::new(0)))?;
+        rt.block_on(crate::update_download::download(&asset,&installer,&AtomicBool::new(false),&AtomicU64::new(0),download_progress))?;
         let _pinned=crate::update_integrity::VerifiedPackage::open(&installer,verified,key)?;
         event("installing",None);
         elevated(&installer,"")?;
@@ -120,7 +125,7 @@ fn setup_inner(cancel:&AtomicBool)->Result<(),String>{
         event("downloading",Some(&manifest.version));
         let installer=root.join("Atlas-Setup.exe");
         let asset=crate::update_download::Asset{url:manifest.url.clone(),size:manifest.size,sha256:manifest.sha256.clone()};
-        rt.block_on(crate::update_download::download(&asset,&installer,cancel,&AtomicU64::new(0)))?;
+        rt.block_on(crate::update_download::download(&asset,&installer,cancel,&AtomicU64::new(0),download_progress))?;
         let _pinned=crate::update_integrity::VerifiedPackage::open(&installer,verified,key)?;
         if cancel.load(Ordering::SeqCst){return Err("Download cancelled".into());}
         event("installing",None);

@@ -3,14 +3,8 @@ $repo=Split-Path $PSScriptRoot -Parent
 $record=Get-Content (Join-Path $PSScriptRoot 'root-installer/build.json') -Raw | ConvertFrom-Json
 $version=(Get-Content (Join-Path $repo 'package.json') -Raw | ConvertFrom-Json).version
 if ($record.version -ne $version) { throw 'Root installer version differs from the release' }
-foreach ($source in $record.sources) {
-    $bytes=[Text.Encoding]::UTF8.GetBytes([IO.File]::ReadAllText((Join-Path $repo $source.path)).Replace("`r`n","`n"))
-    $sha=[Security.Cryptography.SHA256]::Create()
-    try { $sourceHash=([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-','').ToLowerInvariant() } finally { $sha.Dispose() }
-    if ($sourceHash -ne $source.sha256) {
-        throw "Rebuild Install Atlas.exe after changing $($source.path)"
-    }
-}
+& node (Join-Path $PSScriptRoot 'root-installer-inputs.cjs') --verify (Join-Path $PSScriptRoot 'root-installer/build.json')
+if ($LASTEXITCODE -ne 0) { throw 'Root installer sources differ from the release receipt' }
 $exe=Join-Path $repo 'Install Atlas.exe'
 if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $version) { throw 'Root EXE product version differs from the release' }
 if ((Get-Item -LiteralPath $exe).Length -ge 25MB) { throw 'Root installer exceeds the direct-download size budget' }

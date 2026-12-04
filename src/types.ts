@@ -51,7 +51,6 @@ export type Settings = {
   };
   autoTestIntervalSeconds: number;
   autoSearchPingMs: number;
-  autoOptimize?: boolean;
   theme: string;
   wasConnected: boolean;
   favorites: string[];
@@ -62,7 +61,7 @@ export type Snapshot = {
   controlError?: string | null;
   startupStatus?: {desired: boolean; registered: boolean; disabledByWindows: boolean; effective: boolean; error?: string | null};
   desiredConnected?: boolean;
-  recovery?: {phase: string; operationId?: string; active?: {alive:boolean; delay:number | null; ageMs:number}} | null;
+  recovery?: {phase: string; confirmedNode?: string | null; establishedNode?: string | null; switchedTo?: string | null; networkEpoch?: number; sessionId?: string | null; operationId?: string; knownIngressHosts?: number; active?: {name?:string; alive:boolean; delay:number | null; ageMs:number; slowSamples?:number; requiredSlowSamples?:number}} | null;
   refreshingSubscriptions?: string[];
   buildId?: string;
   revision?: number;

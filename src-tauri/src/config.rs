@@ -10,7 +10,6 @@ pub fn same_network_config(previous: &Settings, next: &Settings) -> bool {
     if runtime_nodes(previous)!=runtime_nodes(next) {return false;}
     if previous.auto_test_interval_seconds != next.auto_test_interval_seconds { return false; }
     if previous.auto_search_ping_ms != next.auto_search_ping_ms { return false; }
-    if previous.auto_optimize != next.auto_optimize { return false; }
     if previous.recovery_policy != next.recovery_policy { return false; }
     let mut comparison = next.clone();
     comparison.selected = previous.selected.clone();
@@ -20,6 +19,9 @@ pub fn same_network_config(previous: &Settings, next: &Settings) -> bool {
         .is_some_and(|(a, b)| a == b)
 }
 pub fn generate(s: &Settings, secret: &str) -> Result<String, String> {
+    generate_with_probe(s, secret, None)
+}
+pub(crate) fn generate_with_probe(s: &Settings, secret: &str, probe: Option<&crate::transfer_probe::Route>) -> Result<String, String> {
     if !s.recovery_policy.valid() { return Err("Некорректная политика восстановления".into()); }
     if !(1..=5000).contains(&s.auto_search_ping_ms) {
         return Err("Порог поиска сервера должен быть от 1 до 5000 мс".into());
@@ -86,6 +88,9 @@ pub fn generate(s: &Settings, secret: &str) -> Result<String, String> {
     }
     let mut doc: Value = json!({"mixed-port":17890,"allow-lan":false,"bind-address":"127.0.0.1","mode":"rule","log-level":"warning","ipv6":s.dns.ipv6,"find-process-mode":"always","external-controller":"127.0.0.1:19090","secret":secret,"profile":{"store-selected":false},"tun":{"enable":s.mode=="tun","stack":"mixed","auto-route":true,"strict-route":true,"auto-detect-interface":true,"dns-hijack":["any:53"]},"dns":{"enable":true,"listen":"127.0.0.1:11053","ipv6":s.dns.ipv6,"enhanced-mode":if s.dns.fake_ip{"fake-ip"}else{"redir-host"},"fake-ip-range":"198.18.0.1/16","nameserver":s.dns.servers,"default-nameserver":["1.1.1.1","8.8.8.8"]},"proxies":proxies,"proxy-groups":[{"name":"ATLAS","type":"select","proxies":selection},{"name":"AUTO","type":"select","proxies":names},{"name":"FAILOVER","type":"select","proxies":names}],"rules":rules::compile(s)?});
     doc["mode"] = json!(s.routing_mode);
+    if let Some(route) = probe {
+        route.configure(&mut doc, s)?;
+    }
     // Global mode would bypass PROCESS-PATH rules and feed Xray's outbound
     // back into its own SOCKS inbound. Preserve Global/Direct semantics with
     // explicit MATCH rules while allowing the owned Xray path to dial directly.

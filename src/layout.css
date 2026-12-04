@@ -1,0 +1,86 @@
+/* Shell and panel rhythm, in CSS pixels before the user's display scaling. */
+:root {
+  --gap-xs: 4px;
+  --gap-sm: 8px;
+  --gap-control: 12px;
+  --gap-group: 16px;
+  --gap-section: 24px;
+  --field-height: 40px;
+  --page-width: 1280px;
+  --page-gutter: 40px;
+}
+.visually-hidden {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.connection-blue { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.content main { min-width: 0; max-width: var(--page-width); padding-inline: var(--page-gutter); }
+.topbar { padding-inline: max(var(--page-gutter), calc((100% - var(--page-width)) / 2 + var(--page-gutter))); }
+.main-footer {
+  width: calc(min(100%, var(--page-width)) - 2 * var(--page-gutter));
+  margin-inline: auto;
+}
+@media (max-width: 1100px) { :root { --page-gutter: 28px; } }
+@media (max-width: 760px) { :root { --page-gutter: 20px; } }
+.page-head { align-items: center; gap: var(--gap-group); margin-block-end: var(--gap-section); }
+.page-head > div:first-child { flex: 1 1 auto; min-width: 0; }
+.page-head > button, .page-head > .actions { align-self: center; margin: 0; }
+.page-head > .actions, .toolbar, .actions, .section-head {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gap-control);
+}
+.toolbar { margin-block: var(--gap-section); }
+.page-head + .toolbar { margin-block-start: 0; }
+.section-head { margin-block-end: var(--gap-group); }
+.section-head > button { align-self: center; }
+.settings-section { padding: var(--gap-section); margin-block-end: var(--gap-section); }
+.setting-row { gap: var(--gap-group); padding-block: var(--gap-group); }
+.toolbar > label, .actions > label { margin-block: 0; }
+.actions > input, .toolbar > input { min-width: 0; max-width: 100%; }
+.dialog footer { flex-wrap: wrap; align-items: center; gap: var(--gap-control); }
+.rule-checks > .actions { margin-block-start: var(--gap-control); }
+.rule-checks > .actions button { margin: 0; }
+.update-settings { display: grid; gap: var(--gap-group); justify-items: start; }
+.update-settings > :is(h2,p,button,details) { margin: 0; }
+.update-settings > details { width: 100%; }
+
+/* Retain native disclosure semantics and keyboard operation. */
+details > summary {
+  position: relative;
+  display: block;
+  list-style: none;
+  min-block-size: 36px;
+  padding: var(--gap-sm) 44px var(--gap-sm) var(--gap-control);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--wash);
+  color: var(--ink);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+details > summary::-webkit-details-marker { display: none; }
+details > summary::after {
+  content: "";
+  position: absolute;
+  inset-inline-end: var(--gap-control);
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  color: var(--link);
+  background: linear-gradient(currentColor,currentColor) center / 8px 1.5px no-repeat,
+              linear-gradient(currentColor,currentColor) center / 1.5px 8px no-repeat;
+}
+details[open] > summary::after { background-size: 8px 1.5px, 0 0; }
+details[open] > summary { margin-block-end: var(--gap-control); }
+details > summary:hover { border-color: var(--muted); }
+details > summary:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+details + details { margin-block-start: var(--gap-sm); }

@@ -2,3 +2,7 @@ Install[[:space:]]Atlas.exe binary -filter
 installer/atlas-setup.part* binary -filter
 src-tauri/resources/Atlas.Xray.exe binary -filter
 src-tauri/resources/xray-assets/*.dat binary -filter
+# These files are embedded byte-for-byte by the Windows updater.
+src-tauri/src/lan_trust.ps1 text eol=lf
+src-tauri/tauri.conf.json text eol=lf
+src-tauri/testdata/update-crypto.json text eol=crlf

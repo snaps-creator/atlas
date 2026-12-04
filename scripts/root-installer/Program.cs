@@ -78,14 +78,21 @@ internal sealed class SetupWindow : Form
         status.Text = "Отменяем загрузку…";
         try { File.WriteAllText(cancelFile, "cancel"); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
-    void UpdateStage(string stage, string message)
+    string downloadVersion;
+    void UpdateStage(string stage, string message, int percent)
     {
         if (stage == "installing")
         {
             installing = true; cancel.Enabled = false;
             status.Text = "Пакет проверен. Подтвердите запрос Windows\r\nи завершите установку в открывшемся мастере.";
         }
-        else if (!cancelled && stage == "downloading") status.Text = "Скачиваем полный пакет Atlas " + message + ".\r\nПосле загрузки проверим подпись и целостность.";
+        else if (!cancelled && stage == "downloading")
+        {
+            if (!String.IsNullOrEmpty(message)) downloadVersion = message;
+            progress.Style = ProgressBarStyle.Continuous;
+            if (percent >= 0 && percent <= 100) progress.Value = percent;
+            status.Text = "Скачиваем Atlas " + downloadVersion + " — " + progress.Value + "%";
+        }
     }
     async Task RunInstaller()
     {
@@ -113,7 +120,8 @@ internal sealed class SetupWindow : Form
                         string stage = Convert.ToString(value["stage"]);
                         string message = value.ContainsKey("message") ? Convert.ToString(value["message"]) : "";
                         if (stage == "error") failure = message;
-                        BeginInvoke(new Action(() => UpdateStage(stage, message)));
+                        int percent = value.ContainsKey("percent") && value["percent"] is int ? (int)value["percent"] : -1;
+                        BeginInvoke(new Action(() => UpdateStage(stage, message, percent)));
                     }
                     process.WaitForExit();
                     return process.ExitCode;

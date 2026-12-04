@@ -1133,3 +1133,16 @@ td small {
 .app-picker-list { max-height:230px; overflow:auto; display:grid; grid-template-columns:1fr 1fr; gap:6px; } .app-choice { display:flex; align-items:center; gap:10px; padding:8px; border:1px solid var(--line); border-radius:8px; } .app-choice small { display:block; color:var(--muted); }
 .rules-dialog .app-choice { flex-direction:row; margin:0; min-height:54px; text-align:left; } .rules-dialog .app-choice input { width:auto; } .rules-dialog .app-choice span { min-width:0; overflow-wrap:anywhere; } .rules-dialog footer { position:sticky; bottom:0; background:var(--surface); padding-top:16px; z-index:2; } .rules-dialog .app-picker-list { grid-auto-rows:minmax(54px,auto); } .compact-rules + input, input[aria-label="Поиск правил"] { width:100%; max-width:500px; }
 .rule-checks { margin:24px 0; padding:18px; border:1px solid var(--line); border-radius:12px; } .rule-checks details { padding:10px 0; } .rule-checks summary { cursor:pointer; line-height:1.7; } .dependency-choice { display:flex; flex-direction:row; align-items:center; gap:10px; margin:8px 0; } .dependency-choice small { display:block; color:var(--muted); } .dependency-choice input { width:auto; } .rule-checks button { margin:8px 8px 0 0; }
+
+.connection-indicator { display: inline-flex; align-items: baseline; gap: .4em; font-size: 0.85rem; line-height: 1.3; }
+.connection-indicator i { display: inline-block; width: .48em; height: .48em; border-radius: 50%; background: currentColor; flex: none; align-self: first baseline; }
+.connection-blue { color: #72baff; }
+.connection-yellow { color: #f7d766; }
+.connection-orange { color: #ffa35d; }
+.connection-red { color: #ff8188; }
+.connection-neutral { color: #aeb8ca; }
+[data-theme="light"] .connection-blue { color: #145da4; }
+[data-theme="light"] .connection-yellow { color: #795e00; }
+[data-theme="light"] .connection-orange { color: #974500; }
+[data-theme="light"] .connection-red { color: #ac2434; }
+[data-theme="light"] .connection-neutral { color: #526072; }

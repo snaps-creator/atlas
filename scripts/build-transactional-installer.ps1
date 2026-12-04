@@ -25,6 +25,8 @@ foreach ($name in @('$PLUGINSDIR','bootstrap.exe','bootstrapc.exe','AtlasUpdater
 }
 Copy-Item -LiteralPath (Join-Path $payload 'Atlas.exe') -Destination (Join-Path $payload 'Atlas.Service.exe')
 if ((Get-Item -LiteralPath (Join-Path $payload 'Atlas.exe')).VersionInfo.ProductVersion -ne $Version) { throw 'UI executable version differs from installer version' }
+& node (Join-Path $PSScriptRoot 'verify-package-content.cjs') --cef-runtime $payload | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'CEF runtime failed verification before binding the install receipt' }
 $files = @(Get-ChildItem -LiteralPath $payload -Recurse -File | Sort-Object FullName | ForEach-Object {
     [ordered]@{ path=$_.FullName.Substring($payload.Length+1).Replace('\','/'); size=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
 })

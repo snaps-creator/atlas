@@ -3,6 +3,7 @@ use std::{collections::VecDeque, time::{Duration, Instant}};
 
 const FRESH: Duration = Duration::from_secs(90);
 const LIMIT: usize = 12;
+pub(crate) const DISPLAY_CONTROL: usize = 2;
 #[derive(Clone, Default)]
 pub(crate) struct History(VecDeque<Sample>);
 #[derive(Clone)]
@@ -13,12 +14,15 @@ impl History {
         if self.0.len()==LIMIT { self.0.pop_front(); }
         self.0.push_back(Sample{at:now,control,delay,alive});
     }
-    /// A fast independent control cannot erase a repeated slow direction.
-    /// One isolated slow sample cannot trigger an automatic switch.
+    fn slow_at(&self, now: Instant, threshold: u64, control: usize) -> u8 {
+        self.0.iter().rev()
+            .take_while(|s| now.saturating_duration_since(s.at) < FRESH)
+            .filter(|s| s.control == control)
+            .take_while(|s| s.alive && s.delay.is_some_and(|d| d > threshold))
+            .count() as u8
+    }
     pub fn slow_streak(&self, now: Instant, threshold: u64) -> u8 {
-        (0..2).map(|control|self.0.iter().rev()
-            .filter(|s|s.control==control && now.saturating_duration_since(s.at)<FRESH)
-            .take_while(|s|s.alive && s.delay.is_some_and(|d|d>threshold)).count() as u8).max().unwrap_or(0)
+        self.slow_at(now, threshold, DISPLAY_CONTROL)
     }
     pub fn summary(&self, now: Instant) -> serde_json::Value {
         let fresh: Vec<_>=self.0.iter().filter(|s|now.saturating_duration_since(s.at)<FRESH).collect();
@@ -30,18 +34,21 @@ impl History {
     /// Repeated degradation is a ranking hint, never proof of a dead server.
     pub fn penalty(&self, now: Instant, threshold: u64) -> u8 {
         let failures=self.0.iter().filter(|s|now.saturating_duration_since(s.at)<FRESH && !s.alive).count();
-        if failures>=2 {2} else if self.slow_streak(now,threshold)>=3 {1} else {0}
+        if failures>=2 {2} else if [0,1,DISPLAY_CONTROL].iter().any(|&id|self.slow_at(now,threshold,id)>=3) {1} else {0}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn fast_control_does_not_hide_three_slow_samples_on_other_control() {
+    #[test] fn slow_secondary_informs_quality_but_does_not_override_the_displayed_rtt() {
         let now=Instant::now();let mut h=History::default();
-        for _ in 0..3 {h.record(now,0,Some(50),true);h.record(now,1,Some(600),true);}
-        assert_eq!(h.slow_streak(now,150),3);assert_eq!(h.penalty(now,150),1);
+        for _ in 0..3 {h.record(now,DISPLAY_CONTROL,Some(50),true);h.record(now,1,Some(600),true);}
+        assert_eq!(h.slow_streak(now,150),0);assert_eq!(h.penalty(now,150),1);
         h.record(now,1,Some(80),true);assert_eq!(h.slow_streak(now,150),0);
+        for _ in 0..3 {h.record(now,DISPLAY_CONTROL,Some(151),true);h.record(now,1,Some(50),true);}
+        assert_eq!(h.slow_streak(now,150),3);
+        h.record(now,DISPLAY_CONTROL,Some(150),true);assert_eq!(h.slow_streak(now,150),0);
     }
     #[test] fn isolated_spike_and_expired_history_do_not_penalize_a_path() {
         let now=Instant::now();let mut h=History::default();

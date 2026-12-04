@@ -22,6 +22,7 @@ struct Entry {
     completed: Option<Instant>,
     result: Value,
     needs_full: bool,
+    retry_full_offline: bool,
 }
 #[derive(Default)]
 struct Catalog {
@@ -36,7 +37,7 @@ struct Catalog {
     visible: Option<(Instant,std::collections::HashSet<String>)>,
 }
 #[derive(Clone)]
-struct Ticket { name: String, identity: String, generation: u64, attempt: u64, quick: bool }
+struct Ticket { name: String, identity: String, generation: u64, attempt: u64, quick: bool, retry_full_offline: bool }
 
 impl Catalog {
     fn invalidate(&mut self, now: Instant) {
@@ -48,6 +49,7 @@ impl Catalog {
             entry.pending = false;
             entry.requested = false;
             entry.needs_full = false;
+            entry.retry_full_offline = false;
             entry.due = now;
         }
     }
@@ -59,7 +61,7 @@ impl Catalog {
         self.entries.retain(|name, entry| identities.get(name) == Some(&entry.identity));
         for (name, identity) in identities {
             self.entries.entry(name).or_insert(Entry {identity, attempt:0, pending:false, requested:false,
-                due:now, completed:None, result:Value::Null, needs_full:false});
+                due:now, completed:None, result:Value::Null, needs_full:false, retry_full_offline:false});
         }
     }
     fn request(&mut self, name: Option<&str>, force: bool, now: Instant) {
@@ -98,8 +100,12 @@ impl Catalog {
             entry.attempt = self.sequence;
             entry.pending = true;
             entry.requested = false;
+            // One disposable core serves the whole offline sweep. Keep its next
+            // dispatch together even when individual nodes finish far apart.
+            if !phased { entry.due = now + REFRESH_AFTER; }
             mark_pending(&mut entry.result);
-            Ticket {name,identity:entry.identity.clone(),generation:self.generation,attempt:entry.attempt,quick}
+            Ticket {name,identity:entry.identity.clone(),generation:self.generation,attempt:entry.attempt,quick,
+                    retry_full_offline:!phased && entry.retry_full_offline}
         }).collect::<Vec<_>>();
         self.batch_running = !tickets.is_empty();
         tickets
@@ -122,6 +128,8 @@ impl Catalog {
             return true;
         }
         let mut value = result.clone();
+        let used_full=value.as_object_mut().and_then(|o|o.remove("offlineFullAttempt")).is_some_and(|v|v==true);
+        entry.retry_full_offline=used_full && value["status"]!="ok";
         value["lastAttemptAt"] = entry.result.get("lastAttemptAt").cloned().unwrap_or(json!(wall_ms));
         if value.get("measuredAt").is_none() {value["measuredAt"] = json!(wall_ms);}
         value["pending"] = json!(false);
@@ -130,7 +138,9 @@ impl Catalog {
         value["attemptId"] = json!(ticket.attempt);
         value["networkGeneration"] = json!(ticket.generation);
         value["measurement"] = json!("http_via_node_ms");
-        entry.due = now + if value["status"] == "ok" {REFRESH_AFTER} else {RETRY_AFTER};
+        if entry.due <= now {
+            entry.due = now + if value["status"] == "ok" {REFRESH_AFTER} else {RETRY_AFTER};
+        }
         entry.completed = Some(now);
         entry.pending = false;
         entry.needs_full = false;
@@ -162,9 +172,11 @@ fn mark_pending(value: &mut Value) {
     if !fresh {value["delay"]=Value::Null;}
 }
 fn overlay_live(view: &mut Value, proxies: &Value) {
-    let pending=view["pending"].as_array().cloned().unwrap_or_default();
-    let identities=view["identities"].clone();
-    for (name,value) in view["results"].as_object_mut().unwrap() {
+    let mut results=view["results"].take();
+    let pending:std::collections::HashSet<&str>=view["pending"].as_array().into_iter().flatten()
+        .filter_map(Value::as_str).collect();
+    let identities=&view["identities"];
+    for (name,value) in results.as_object_mut().unwrap() {
         if value["probeId"].is_string() && value["probeId"]!=identities[name] {*value=Value::Null;}
         let record=&proxies["proxies"][name]["atlasHealth"];
         // A controller snapshot may have started before this batch completed.
@@ -173,20 +185,31 @@ fn overlay_live(view: &mut Value, proxies: &Value) {
             v["operationId"].as_u64().unwrap_or(0));
         if record.is_object() && record["probeId"]==identities[name]
             && (!value.is_object() || age(record)>=age(value)) { *value=record.clone(); }
-        if pending.iter().any(|n|n==name) {mark_pending(value);}
+        if pending.contains(name.as_str()) {mark_pending(value);}
     }
-    let mut selected="ATLAS";
+    let routes = &proxies["proxies"];
+    let mut selected = "ATLAS";
     let mut seen=std::collections::HashSet::new();
-    while seen.insert(selected) {
-        if let Some(next)=proxies["proxies"][selected]["now"].as_str() {selected=next;} else {break;}
-    }
-    view["selected"]=if identities.get(selected).is_some() {json!(selected)} else {Value::Null};
+    view["selected"] = loop {
+        if !seen.insert(selected) { break Value::Null; }
+        let Some(route) = routes.get(selected) else { break Value::Null; };
+        if let Some(next) = route["now"].as_str() {
+            selected = next;
+            continue;
+        }
+        // AUTO also contains session-only transport variants. Preserve their
+        // exact outbound name when comparing the selector with service evidence.
+        let in_pool = || routes["AUTO"]["all"].as_array()
+            .is_some_and(|members| members.iter().any(|name| name.as_str() == Some(selected)));
+        break if identities.get(selected).is_some() || in_pool() { json!(selected) } else { Value::Null };
+    };
+    view["results"]=results;
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Refresh(Arc<Mutex<Catalog>>);
 fn identities(snapshot: &ReadSnapshot) -> BTreeMap<String,String> {
-    snapshot.settings.servers().iter().filter_map(|node|node["name"].as_str()
+    snapshot.settings.subscriptions.iter().flat_map(|s| &s.servers).filter_map(|node|node["name"].as_str()
         .map(|name|(name.to_owned(),latency::node_identity(node)))).collect()
 }
 impl Refresh {
@@ -199,7 +222,7 @@ impl Refresh {
         // only on a configuration revision, not once per result or UI read.
         if state.revision==Some(snapshot.revision) && state.context==context {return;}
         state.reconcile(identities(snapshot),context,Instant::now());
-        state.priority=snapshot.settings.servers().iter().filter(|node|
+        state.priority=snapshot.settings.subscriptions.iter().flat_map(|s| &s.servers).filter(|node|
             node["name"]==snapshot.settings.selected || crate::model::repository::node_id(node).is_some_and(|id|snapshot.settings.favorites.iter().any(|favorite|favorite==id))
         ).filter_map(|node|node["name"].as_str().map(str::to_owned)).collect();
         state.revision=Some(snapshot.revision);
@@ -291,7 +314,8 @@ impl Refresh {
                                     if snapshot.status == "Connected" {
                                         latency::batch_pass(snapshot.client.clone(),&names,tickets[0].quick,&progress,&current)
                                     } else {
-                                        latency::offline_batch_stream_cancel(snapshot.settings.clone(),snapshot.binary.clone(),snapshot.directory.clone(),&names,&progress,&current)
+                                        let full=tickets.iter().filter(|t|t.retry_full_offline).map(|t|t.name.as_str()).collect();
+                                        latency::offline_batch_stream_cancel(snapshot.settings.clone(),snapshot.binary.clone(),snapshot.directory.clone(),&names,&full,&progress,&current)
                                     }
                                 })).unwrap_or_else(|_|Err("Фоновая проверка прервана; будет повторена".into()));
                                 if let Err(error) = outcome {
@@ -378,8 +402,13 @@ mod tests {
         let stop=Arc::new(AtomicBool::new(false));let refresh=Refresh::default();
         let worker=refresh.spawn(reads.clone(),stop.clone(),Arc::new(||{}));
         let begin=Instant::now();let mut attempts=BTreeMap::<String,std::collections::BTreeSet<u64>>::new();
-        let mut first=None;let mut max_age=0;let mut max_pending=0;let mut max_observed_age=0;let mut stale_samples=0;let mut latest=Value::Null;
-        while begin.elapsed()<Duration::from_secs(75) {
+        let mut first=None;let mut first_sweep=None;let mut second_sweep=None;
+        let cutoff=Duration::from_secs(75);
+        let observe_tail=std::env::var_os("ATLAS_SCHEDULER_OBSERVE_TAIL").is_some();
+        let end=cutoff+if observe_tail {Duration::from_secs(20)} else {Duration::ZERO};
+        let mut twice_at_cutoff=0;
+        let mut max_age=0;let mut max_pending=0;let mut max_observed_age=0;let mut stale_samples=0;let mut latest=Value::Null;
+        while begin.elapsed()<end {
             latest=refresh.view(&reads.get().unwrap(),None,false);
             max_pending=max_pending.max(latest["pending"].as_array().unwrap().len());
             for (name,result) in latest["results"].as_object().unwrap() {
@@ -394,6 +423,13 @@ mod tests {
                     max_age=max_age.max(wall.saturating_sub(result["measuredAt"].as_u64().unwrap()));
                 }
             }
+            let twice=attempts.values().filter(|ids|ids.len()>=2).count();
+            if begin.elapsed()<=cutoff {twice_at_cutoff=twice;}
+            if attempts.len()==count {
+                first_sweep.get_or_insert(begin.elapsed().as_millis());
+                if twice==count { second_sweep.get_or_insert(begin.elapsed().as_millis()); }
+            }
+            if observe_tail && begin.elapsed()>=cutoff && second_sweep.is_some() {break;}
             std::thread::sleep(Duration::from_millis(200));
         }
         stop.store(true,Ordering::SeqCst);worker.join().unwrap();
@@ -401,8 +437,11 @@ mod tests {
         let min_attempts=attempts.values().map(|v|v.len()).min().unwrap_or(0);
         let remaining=std::fs::read_dir(&directory).unwrap().count();
         println!("REAL_AUTO {}",json!({"nodes":count,"covered":attempts.len(),"minCompletedAttempts":min_attempts,"firstMs":first,
-            "durationMs":begin.elapsed().as_millis(),"maxFreshAgeMs":max_age,"maxObservedAgeMs":max_observed_age,"staleSamples":stale_samples,"maxPending":max_pending,"finalStatuses":statuses,"remainingProbeDirectories":remaining}));
-        assert_eq!(attempts.len(),count);assert!(min_attempts>=2);assert_eq!(remaining,0);std::fs::remove_dir(directory).unwrap();
+            "durationMs":begin.elapsed().as_millis(),"firstSweepMs":first_sweep,"secondSweepMs":second_sweep,
+            "nodesCompletedTwice":attempts.values().filter(|ids|ids.len()>=2).count(),"nodesCompletedTwiceAt75s":twice_at_cutoff,
+            "maxFreshAgeMs":max_age,"maxObservedAgeMs":max_observed_age,"staleSamples":stale_samples,"maxPending":max_pending,"finalStatuses":statuses,"remainingProbeDirectories":remaining}));
+        assert_eq!(remaining,0);std::fs::remove_dir(directory).unwrap();
+        assert_eq!(attempts.len(),count);assert_eq!(twice_at_cutoff,count,"two complete measurements within 75 s");assert!(min_attempts>=2);
     }
     fn catalog(now: Instant) -> Catalog {
         let mut c=Catalog::default();c.reconcile(BTreeMap::from([("a".into(),"config-a".into()),("b".into(),"config-b".into())]),"network".into(),now);c
@@ -423,6 +462,46 @@ mod tests {
         }
         assert_eq!(c.take(now+Duration::from_secs(60)).len(),126);
         assert!(c.take(now+Duration::from_secs(120)).is_empty());
+    }
+    #[test]
+    fn offline_long_retry_is_reused_only_after_an_unsuccessful_full_check() {
+        let start=Instant::now();
+        let mut c=catalog(start);
+        let first=c.take(start);
+        assert!(first.iter().all(|ticket|!ticket.retry_full_offline));
+        for ticket in &first {
+            c.accept(ticket,&json!({"status":"timeout","offlineFullAttempt":true}),start,0);
+            assert!(c.entries[&ticket.name].result.get("offlineFullAttempt").is_none());
+        }
+        c.batch_running=false;
+        let second=c.take(start+REFRESH_AFTER);
+        assert_eq!(second.len(),2);
+        for ticket in &second {
+            assert!(ticket.retry_full_offline);
+            c.accept(ticket,&json!({"status":"ok","delay":42,"offlineFullAttempt":true}),start+REFRESH_AFTER,60000);
+        }
+        c.batch_running=false;
+        let third=c.take(start+2*REFRESH_AFTER);
+        assert_eq!(third.len(),2);
+        assert!(third.iter().all(|ticket|!ticket.retry_full_offline));
+    }
+    #[test]
+    fn offline_sweep_uses_one_due_time_for_fast_and_slow_nodes() {
+        let start=Instant::now();
+        let mut c=catalog(start);
+        let work=c.take(start);
+        c.accept(&work[0],&json!({"status":"ok","delay":42}),start+Duration::from_secs(2),2000);
+        c.accept(&work[1],&json!({"status":"timeout"}),start+Duration::from_secs(18),18000);
+        c.batch_running=false;
+        assert!(c.take(start+Duration::from_secs(59)).is_empty());
+        let next=c.take(start+REFRESH_AFTER);
+        assert_eq!(next.len(),2);
+        // A sweep that already exceeded its interval cannot immediately catch up.
+        let late=start+REFRESH_AFTER*3;
+        for job in &next {c.accept(job,&json!({"status":"timeout"}),late,180000);}
+        c.batch_running=false;
+        assert!(c.take(late).is_empty());
+        assert_eq!(c.take(late+REFRESH_AFTER).len(),2);
     }
     #[test]
     fn manual_restart_retires_old_results_and_coalesces_clicks_into_one_fresh_batch() {
@@ -507,7 +586,19 @@ mod tests {
                         let n=stream.read(&mut chunk).unwrap_or(0);if n==0 {break;}bytes.extend_from_slice(&chunk[..n]);
                     }
                     let request=String::from_utf8_lossy(&bytes);
-                    let body=if request.contains("/delay?") {count.fetch_add(1,Ordering::SeqCst);json!({"delay":43})} else {json!({"proxies":{"a":{"type":"Socks5","extra":{format!("{}?atlas_probe=1",latency::DISPLAY_URL):{"alive":true}}}}})}.to_string();
+                    let path=request.lines().next().and_then(|line|line.split_whitespace().nth(1)).unwrap_or("");
+                    let proxy=json!({"name":"a","type":"Socks5","extra":{format!("{}?atlas_probe=1",latency::DISPLAY_URL):{"alive":true}}});
+                    let body=if path.starts_with("/proxies/a/delay?") {
+                        count.fetch_add(1,Ordering::SeqCst);
+                        json!({"delay":43})
+                    } else if path=="/proxies/a" {
+                        proxy
+                    } else if path=="/proxies" {
+                        json!({"proxies":{"a":proxy}})
+                    } else {
+                        let _=write!(stream,"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    }.to_string();
                     let _=write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
                 } else {std::thread::sleep(Duration::from_millis(1));}
             }
@@ -562,5 +653,23 @@ mod tests {
         assert_eq!(view["results"]["a"]["pending"],true);
         view["pending"]=json!([]);view["identities"]["a"]=json!("replaced");overlay_live(&mut view,&proxies);
         assert!(view["results"]["a"].is_null());
+    }
+
+    #[test]
+    fn selected_runtime_variant_is_visible_without_copying_its_parent_latency() {
+        let mut view = json!({"results":{"a":null},"identities":{"a":"id"},"pending":[]});
+        let mut routes = json!({"proxies":{
+            "ATLAS":{"now":"AUTO"},"AUTO":{"now":"a · защита","all":["a","a · защита"]},
+            "a":{"atlasHealth":{"probeId":"id","status":"ok","delay":48}},"a · защита":{}
+        }});
+        overlay_live(&mut view, &routes);
+        assert_eq!(view["selected"], "a · защита");
+        assert!(view["results"].get("a · защита").is_none());
+        routes["proxies"]["AUTO"]["now"] = json!("missing");
+        overlay_live(&mut view, &routes);
+        assert!(view["selected"].is_null());
+        routes["proxies"]["AUTO"]["now"] = json!("ATLAS");
+        overlay_live(&mut view, &routes);
+        assert!(view["selected"].is_null());
     }
 }

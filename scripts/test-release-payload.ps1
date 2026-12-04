@@ -28,8 +28,10 @@ foreach ($name in @('Atlas.exe','Atlas.Service.exe','AtlasUpdater.exe','AtlasMai
 # The stable installed launcher is a copy of the native AtlasUpdater.exe.
 # A distinct AtlasLauncher.exe is deliberately not part of this contract.
 if ((Get-FileHash (Join-Path $root 'Atlas.exe')).Hash -ne (Get-FileHash (Join-Path $root 'Atlas.Service.exe')).Hash) {throw 'Release contract: app/service identity mismatch'}
-foreach ($name in @('libcef.dll','chrome_elf.dll','libEGL.dll','libGLESv2.dll','d3dcompiler_47.dll','dxcompiler.dll','dxil.dll','vk_swiftshader.dll','vulkan-1.dll')) {Assert-X64 (Require-File $name)}
-foreach ($name in @('chrome_100_percent.pak','chrome_200_percent.pak','resources.pak','icudtl.dat','v8_context_snapshot.bin','vk_swiftshader_icd.json','locales/en-US.pak','resources/geoip-manifest.json','resources/xray-manifest.json','resources/LICENSE-geoip','resources/LICENSE-mihomo','resources/LICENSE-xray')) { $null=Require-File $name }
+$null=Require-File 'libcef.dll'
+& node (Join-Path $PSScriptRoot 'verify-package-content.cjs') --cef-runtime $root | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'Release contract: CEF runtime failed pinned distribution verification' }
+foreach ($name in @('resources/geoip-manifest.json','resources/xray-manifest.json','resources/LICENSE-geoip','resources/LICENSE-mihomo','resources/LICENSE-xray')) { $null=Require-File $name }
 $core=Get-Content (Join-Path $repo 'src-tauri/resources/atlas-core-manifest.json') -Raw|ConvertFrom-Json
 $xray=Get-Content (Join-Path $repo 'src-tauri/resources/xray-manifest.json') -Raw|ConvertFrom-Json
 foreach ($entry in @(@('resources/Atlas.Core.exe',$core.brandedSha256),@('resources/Atlas.Xray.exe',$xray.brandedSha256),@('resources/xray-assets/geoip.dat',$xray.geoipSha256),@('resources/xray-assets/geosite.dat',$xray.geositeSha256))) {

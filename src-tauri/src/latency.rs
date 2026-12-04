@@ -36,18 +36,72 @@ pub(crate) fn fixture_full(client:&ApiClient,names:&[String],timeout:u64,workers
     run_display_batch_with_workers(&order,workers,&|name|serde_json::to_value(display_probe(client,name,DISPLAY_URL,timeout)).unwrap(),progress)
 }
 pub(crate) fn offline_batch_stream_cancel(settings: Settings, binary: PathBuf, parent: PathBuf, names: &[String],
+    full: &std::collections::HashSet<&str>,
     progress: &(dyn Fn(&str, &Value) + Sync), current: &(dyn Fn(&str) -> bool + Sync)) -> Result<Value,String> {
     with_offline_core(settings,binary,parent,|client| {
-        let first=display_batch_pass(client.clone(),names,DISPLAY_URL,DISCOVERY_TIMEOUT_MS,true,
-            &|name,value| {if value["retryFull"]!=true {progress(name,value);}},current)?;
-        let retry:Vec<_>=names.iter().filter(|name|first[*name]["retryFull"]==true && current(name)).cloned().collect();
-        let mut results=first.as_object().cloned().unwrap_or_default();
-        if !retry.is_empty() {
-            let full=display_batch_stream_cancel(client,&retry,DISPLAY_URL,DISPLAY_TIMEOUT_MS,progress,current)?;
-            results.extend(full.as_object().cloned().unwrap_or_default());
-        }
-        Ok(Value::Object(results))
+        let proxies=client.api("GET","/proxies",None).unwrap_or(Value::Null);
+        let ordered=discovery_order(names,&proxies,DISPLAY_URL);
+        Ok(offline_passes(&ordered, full, DISPLAY_WORKERS, &|name, quick| {
+            if !current(name) { return json!({"status":"cancelled","delay":null,"attempts":0}); }
+            progress(name,&json!({"status":"testing","delay":null,"attempts":0}));
+            let result=if quick { quick_display_probe(&client,name,DISPLAY_URL,DISCOVERY_TIMEOUT_MS) }
+                else { display_probe(&client,name,DISPLAY_URL,DISPLAY_TIMEOUT_MS) };
+            serde_json::to_value(result).unwrap()
+        }, &|name,result| {if current(name) {progress(name,result);}}))
     })
+}
+
+/// Start deferred checks as slots become available, while keeping most workers
+/// available to discover responsive nodes in the unvisited part of the catalog.
+fn offline_passes(
+    names: &[String], full: &std::collections::HashSet<&str>, workers: usize,
+    probe: &(dyn Fn(&str, bool) -> Value + Sync),
+    progress: &(dyn Fn(&str, &Value) + Sync),
+) -> Value {
+    struct Queue<'a> {
+        new: std::collections::VecDeque<&'a String>,
+        deferred: std::collections::VecDeque<&'a String>,
+        retrying: usize,
+    }
+    // A node that exhausted both checks last minute starts directly with its
+    // full deadline. A successful result restores its short first check.
+    let (deferred,new)=names.iter().partition(|n|full.contains(n.as_str()));
+    let queue = std::sync::Mutex::new(Queue {new, deferred, retrying: 0});
+    let results = std::sync::Mutex::new(serde_json::Map::new());
+    // On later sweeps overlap known slow probes with discovery in proportion
+    // to their share of this batch. Keep at least half the pool for new nodes.
+    // The worker cap, deadlines and number of attempts stay the same.
+    let known_share = (workers * full.len().min(names.len())).div_ceil(names.len().max(1));
+    let early_retries = known_share.max(workers / 4).min(workers / 2).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..names.len().min(workers) {
+            scope.spawn(|| loop {
+                let next = {
+                    let mut q = queue.lock().unwrap();
+                    if !q.deferred.is_empty() && (q.new.is_empty() || q.retrying < early_retries) {
+                        q.retrying += 1;
+                        q.deferred.pop_front().map(|name| (name, false))
+                    } else {
+                        q.new.pop_front().map(|name| (name, true))
+                    }
+                };
+                let Some((name, quick)) = next else { break };
+                let mut value = probe(name, quick);
+                if quick && value["retryFull"] == true {
+                    queue.lock().unwrap().deferred.push_back(name);
+                    continue;
+                }
+                if !quick {
+                    queue.lock().unwrap().retrying -= 1;
+                    value["offlineFullAttempt"]=json!(true);
+                }
+                stamp_result(&mut value);
+                progress(name, &value);
+                results.lock().unwrap().insert(name.clone(), value);
+            });
+        }
+    });
+    Value::Object(results.into_inner().unwrap())
 }
 
 /// Run a disposable, unprivileged Mihomo instance for URL tests while Atlas
@@ -116,11 +170,16 @@ fn display_batch_pass(client: ApiClient, names: &[String], endpoint: &str, timeo
         if !current(name) {return TestResult {evidence:Default::default(),status:"cancelled".into(),delay:None,attempts:0,error:None};}
         progress(name,&json!({"status":"testing","delay":null,"attempts":0}));
         if quick {
-            client.api("GET",&display_pass_path(name,endpoint,deadline,true),None)
-                .and_then(certified_record).and_then(|v|serde_json::from_value(v).map_err(|e|e.to_string()))
-                .unwrap_or_else(|e|failed_result(e,crate::probe_state::now_ms()))
+            quick_display_probe(&client,name,endpoint,deadline)
         } else {display_probe(&client, name, endpoint, deadline)}
     }, &|name,result| {if current(name) {progress(name,result);}}))
+}
+
+fn quick_display_probe(client:&ApiClient,name:&str,endpoint:&str,deadline:u64)->TestResult {
+    let started=crate::probe_state::now_ms();
+    client.api("GET",&display_pass_path(name,endpoint,deadline,true),None)
+        .and_then(certified_record).and_then(|v|serde_json::from_value(v).map_err(|e|e.to_string()))
+        .unwrap_or_else(|e|failed_result(e,started))
 }
 
 // One IPC request submits a set of independent tests; one poll collects their
@@ -563,6 +622,43 @@ mod tests {
         assert!(published.iter().all(|(_,v)|v["attempts"]==1));
     }
     #[test]
+    fn offline_retries_leave_capacity_for_unvisited_nodes() {
+        use std::sync::{Condvar,Mutex,atomic::{AtomicUsize,Ordering}};
+        use std::time::Duration;
+        let names:Vec<String>=(0..20).map(|i|i.to_string()).collect();
+        let near_end=names.len()-4;
+        let discovered=Mutex::new(0usize);
+        let available=Condvar::new();
+        let early=AtomicUsize::new(0);
+        let published=Mutex::new(std::collections::HashSet::new());
+        let retries=AtomicUsize::new(0);
+        let seeded=std::collections::HashSet::from(["0"]);
+        let results=offline_passes(&names,&seeded,4,&|name,quick| {
+            if quick {
+                assert_ne!(name,"0");
+                let mut count=discovered.lock().unwrap();
+                *count+=1;
+                if *count==near_end {available.notify_all();}
+                if name.parse::<usize>().unwrap()<12 {return json!({"retryFull":true});}
+            } else {
+                retries.fetch_add(1,Ordering::SeqCst);
+                let count=discovered.lock().unwrap();
+                if *count<near_end {
+                    assert_eq!(early.fetch_add(1,Ordering::SeqCst),0);
+                    let (_completed,timeout)=available.wait_timeout_while(count,Duration::from_secs(3),|n|*n<near_end).unwrap();
+                    assert!(!timeout.timed_out());
+                }
+            }
+            json!({"status":"ok","delay":20})
+        },&|name,value| {
+            assert_eq!(value["status"],"ok");
+            assert!(published.lock().unwrap().insert(name.to_owned()));
+        });
+        assert_eq!(retries.into_inner(),12);
+        assert_eq!(results.as_object().unwrap().len(),names.len());
+        assert_eq!(published.into_inner().unwrap().len(),names.len());
+    }
+    #[test]
     fn batch_keeps_a_real_controller_reply_that_takes_longer_than_short_discovery() {
         use std::{io::{Read,Write}, net::TcpListener, time::{Duration,Instant}};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -589,14 +685,16 @@ mod tests {
                         let mut bytes = [0;4096];
                         let len = stream.read(&mut bytes).unwrap();
                         let request = String::from_utf8_lossy(&bytes[..len]);
-                        let health=json!({"type":"Socks5","extra":{format!("{}?atlas_probe=1",DISPLAY_URL):{"alive":true}}});
-                        let proxies=json!({"proxies":{"slow":health,"fast":health}}).to_string();
-                        let body = if request.starts_with("GET /proxies HTTP/") { proxies.as_str() }
+                        let health=|name:&str|json!({"name":name,"type":"Socks5","extra":{format!("{}?atlas_probe=1",DISPLAY_URL):{"alive":true}}});
+                        let path=request.split_whitespace().nth(1).unwrap();
+                        let body=if path=="/proxies" {json!({"proxies":{"slow":health("slow"),"fast":health("fast")}})}
+                        else if path=="/proxies/fast" {health("fast")}
+                        else if path=="/proxies/slow" {health("slow")}
                         else {
                             assert!(request.contains("timeout=10000"));
                             if request.contains("/slow/") { std::thread::sleep(Duration::from_millis(1700)); }
-                            "{\"delay\":210}"
-                        };
+                            json!({"delay":210})
+                        }.to_string();
                         write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
                     });
                 }

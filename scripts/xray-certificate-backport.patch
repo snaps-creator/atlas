@@ -1,0 +1,37 @@
+--- a/transport/internet/grpc/dial.go
++++ b/transport/internet/grpc/dial.go
+@@ -136,10 +136,7 @@
+ 				}
+ 
+ 				if tlsConfig != nil {
+-					config := tlsConfig.GetTLSConfig()
+-					if config.ServerName == "" && address.Family().IsDomain() {
+-						config.ServerName = address.Domain()
+-					}
++					config := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
+ 					if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
+ 						return tls.UClient(c, config, fingerprint), nil
+ 					} else { // Fallback to normal gRPC TLS
+--- a/transport/internet/hysteria/dialer.go
++++ b/transport/internet/hysteria/dialer.go
+@@ -454,7 +454,7 @@
+ 			ctx:            ctx,
+ 			dest:           dest,
+ 			config:         config,
+-			tlsConfig:      tlsConfig.GetTLSConfig(),
++			tlsConfig:      tlsConfig.GetTLSConfig(tls.WithDestination(dest)),
+ 			socketConfig:   streamSettings.SocketSettings,
+ 			udpmaskManager: streamSettings.UdpmaskManager,
+ 			quicParams:     streamSettings.QuicParams,
+--- a/transport/internet/tls/config.go
++++ b/transport/internet/tls/config.go
+@@ -331,6 +331,9 @@
+ 	}
+ 
+ 	if verifyResult == foundCA { // if found CA, we need to verify here
++		if len(r.Config.ServerName) == 0 {
++			return errors.New("Pinning CA needs a valid ServerName")
++		}
+ 		opts := x509.VerifyOptions{
+ 			Roots:         CAs,
+ 			CurrentTime:   time.Now(),

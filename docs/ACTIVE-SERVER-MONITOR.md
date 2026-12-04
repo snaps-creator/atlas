@@ -26,18 +26,23 @@ trigger earlier checks; batches do not overlap. Successful measurements expire
 after 90 seconds; failures replace prior successes immediately. The service
 does not run an additional continuous reserve/quarantine sweep.
 
-AUTO and FAILOVER monitor the selected node every ten seconds, with one pending
-probe at a time. With autoOptimize enabled, the first sample above
-autoSearchPingMs (default 150 ms) starts a bounded six-worker candidate search.
-Confirmed failure starts recovery regardless of autoOptimize. A candidate must meet that
-threshold. Only the service changes the selector; a fresh node check, real
+AUTO and FAILOVER normally monitor the selected node every ten seconds, with one pending
+probe at a time. Transfer evidence expires after 30 seconds. The service schedules
+a renewal one short-probe timeout before expiry so it can collect fresh evidence
+between regular polls. A pending renewal keeps the original expiry. Three slow
+samples (consecutive across both control URLs or on
+one control) above autoSearchPingMs (default 150 ms) start a bounded candidate
+search. Changing the threshold re-evaluates fresh measurements of the active node.
+A latency-driven replacement must meet the threshold and pass traffic verification.
+A confirmed failure triggers recovery regardless of latency. Only the service changes the selector; a fresh node check, real
 HTTPS traffic through its live proxy listener and selector confirmation precede
 success. Manual selections invalidate automatic work. A failed switch restores
 the former selector without claiming that the former path is healthy.
 
-Display and search use the restored 3.0.3 HTTP warm-request metric, with the
-existing HTTP 204 and concrete-outbound checks. Authenticated HTTPS route and
-tunnel verification remains separate. See [the measured comparison](ping-3.0.3-comparison.md).
+Server cards show a warm HTTP request. The service uses two HTTPS control URLs
+for its active and candidate latency measurements. Both paths use the concrete
+outbound and check HTTP 204. The latency limit is inclusive and imposes no
+minimum percentage improvement. Readiness also requires a successful transfer. See [the measured comparison](ping-3.0.3-comparison.md).
 
 An exhausted search requests one bounded subscription refresh and rescan.
 Failed incidents use exponential backoff, a refresh cooldown, and a single

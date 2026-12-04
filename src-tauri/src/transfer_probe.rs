@@ -1,8 +1,17 @@
-//! Explicit support-export diagnostic. Never used by background recovery.
+//! The support export follows user rules. Service health uses a separate pinned listener.
+#[path="transfer_route.rs"]
+mod routed;
+pub(crate) use routed::*;
 use serde_json::{json,Value};
 use std::{io::Read, time::{Duration,Instant}};
 const BYTES:usize=1_048_576;
 const ENDPOINT:&str="https://speed.cloudflare.com/__down?bytes=1048576";
+fn validate_body(status:u16, expected_status:u16, headers:&reqwest::header::HeaderMap, length:Option<u64>, expected:usize)->Result<(),&'static str> {
+    if status!=expected_status {return Err("unexpected_status");}
+    if headers.get("content-encoding").is_some_and(|v|v!="identity") {return Err("encoded_body");}
+    if length.is_some_and(|n|n!=expected as u64) {return Err("unexpected_length");}
+    Ok(())
+}
 
 pub(crate) fn run(proxy:&str, deadline:Instant)->Value {
     let remaining=deadline.saturating_duration_since(Instant::now());
@@ -14,14 +23,12 @@ fn measure(endpoint:&str,proxy:&str,expected:usize,timeout:Duration)->Value {
     let mut bytes=0usize;let mut first_byte=None;let mut status=None;
     let result=(|| ->Result<(),&'static str> {
         let proxy=reqwest::Proxy::all(proxy).map_err(|_|"invalid_proxy")?;
-        let client=reqwest::blocking::Client::builder().no_proxy().proxy(proxy)
+        let client=reqwest::blocking::Client::builder().no_proxy().no_gzip().no_brotli().no_deflate().no_zstd().proxy(proxy)
             .connect_timeout(timeout.min(Duration::from_secs(3))).timeout(timeout)
             .redirect(reqwest::redirect::Policy::none()).build().map_err(|_|"client_error")?;
-        let mut response=client.get(endpoint).header("Accept-Encoding","identity").send().map_err(|_|"request_failed")?;
+        let mut response=client.get(endpoint).header("Accept-Encoding","identity").header("Cache-Control","no-cache, no-store").send().map_err(|_|"request_failed")?;
         status=Some(response.status().as_u16());
-        if status!=Some(200) {return Err("unexpected_status");}
-        if response.headers().get("content-encoding").is_some_and(|v|v!="identity") {return Err("encoded_body");}
-        if response.content_length().is_some_and(|n|n!=expected as u64) {return Err("unexpected_length");}
+        validate_body(response.status().as_u16(),200,response.headers(),response.content_length(),expected)?;
         let mut first=[0u8;1];
         if response.read(&mut first).map_err(|_|"body_incomplete")?!=1 {return Err("body_incomplete");}
         bytes=1;first_byte=Some(started.elapsed());

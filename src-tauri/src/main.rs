@@ -69,6 +69,7 @@ fn run_application() {
                 }
             })
             .setup(|app| {
+                atlas::create_main_window(app)?;
                 if let Some(window) = app.get_webview_window("main") { let _ = window.hide(); }
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {

@@ -37,7 +37,7 @@ fn upgrade_mode(root:&Path,source:&Path,installer:&Path,deferred:bool)->Result<(
     let (_,artifact_hash)=crate::update_transaction::digest(installer)?;
     let _lease=crate::update_lock::UpdateLock::acquire_operation()?;
     let expected=crate::update_service::command(root)?;
-    let service=if crate::update_service::Service::exists()?{Some(crate::update_service::Service::open(false)?.configuration()?)}else{None};
+    let service=if crate::update_service::Service::exists()?{Some(crate::update_service::Service::open(crate::update_service::Access::Inspect)?.configuration()?)}else{None};
     if !root.join("current.json").exists() && service.as_ref().is_some_and(|s|!s.binary.eq_ignore_ascii_case(&expected)){return Err("Existing Atlas service belongs to another installation".into());}
     std::fs::create_dir_all(root).map_err(|e|e.to_string())?;
     crate::update_windows::protect_installation(root)?;
@@ -55,12 +55,15 @@ fn upgrade_mode(root:&Path,source:&Path,installer:&Path,deferred:bool)->Result<(
         }
         if transaction.journal.stage==Stage::Committed && transaction.journal.active==candidate {
             candidate.verify(&transaction.version_path(&candidate))?;
+            crate::update_windows::repair_lan_firewall(root,&candidate);
             drop(transaction);
             return crate::update_launcher::launch(root,false);
         }
-        let current_service=if crate::update_service::Service::exists()?{crate::update_service::Service::open(false)?.configuration()?.binary}else{String::new()};
+        let current_service=if crate::update_service::Service::exists()?{crate::update_service::Service::open(crate::update_service::Access::Inspect)?.configuration()?.binary}else{String::new()};
+        if !deferred { crate::update_service::Service::check_install_access(!current_service.is_empty())?; }
         transaction.begin_next(candidate,artifact_hash,current_service)?
     }else{
+        if !deferred { crate::update_service::Service::check_install_access(service.is_some())?; }
         let previous=if service.is_some(){Version::snapshot_legacy(root,file_version(&root.join("Atlas.exe"))?)?}else{
             if root.join("Atlas.exe").exists() || root.join("Atlas.Service.exe").exists(){return Err("Unregistered Atlas files require recovery before a clean installation".into());}
             Version::absent()
@@ -103,6 +106,7 @@ pub fn activate_prepared(root:&Path)->Result<(),String>{
     let mut transaction=Transaction::open(root)?;
     if !deferred_matches(root,&transaction) {return Err("No matching prepared local update".into());}
     transaction.journal.candidate.verify(&transaction.version_path(&transaction.journal.candidate))?;
+    crate::update_service::Service::check_install_access(crate::update_service::Service::exists()?)?;
     let mut host=crate::update_windows::Windows::prepare(&transaction,crate::update_user::database()?)?;
     crate::update_supervisor::activate(&mut transaction,&mut host)?;
     // Deferred activation skips the NSIS section that normally updates Apps & Features.

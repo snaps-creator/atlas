@@ -393,6 +393,22 @@ mod tests {
         assert!(retry_after("invalid",now).is_none());
     }
     #[test]
+    fn deterministic_import_corpus_round_trips_plain_and_encoded_subscriptions() {
+        let labels = ["office", "Lab%20east", "%D0%A2%D0%B5%D1%81%D1%82", "IPv4"];
+        let separators = ["\n", "\r\n"];
+        for seed in 0..128 {
+            let line = format!("vless://{}@node{seed}.example:443?security=tls&type=ws#{}",
+                uuid::Uuid::nil(), labels[seed % labels.len()]);
+            let body = [line.as_str(), line.as_str()].join(separators[seed % separators.len()]);
+            let expected = parse(&body).expect("valid synthetic subscription");
+            assert_eq!(parse(&STANDARD.encode(&body)).unwrap(), expected);
+            let cut = (seed * 31) % body.len(); // Input consists solely of ASCII bytes.
+            if let Ok(nodes) = parse(&body[..cut]) {
+                assert!(nodes.iter().all(|node| node["name"].is_string()));
+            }
+        }
+    }
+    #[test]
     fn explicit_empty_is_distinct_from_damage_and_validators_are_representation_scoped() {
         let options=crate::subscription_options::Options::default();
         assert!(parse_response("proxies: []",&Default::default(),&options,"https://a.example").unwrap().explicit_empty);
