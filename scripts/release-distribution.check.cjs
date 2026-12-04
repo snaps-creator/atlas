@@ -58,3 +58,26 @@ test("one public full installer is paired with metadata and temporary CI evidenc
     ),
   );
 });
+
+test("the Windows updater checks metadata without enabling archive installation", () => {
+  const manifest = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+  const updater = manifest.split(/\r?\n/).find(line => line.startsWith("tauri-plugin-updater ="));
+  assert.match(updater, /default-features\s*=\s*false/);
+  assert.match(updater, /"rustls-tls"/);
+  assert.match(updater, /"system-proxy"/);
+  assert.doesNotMatch(updater, /"zip"/);
+  const { permissions } = JSON.parse(fs.readFileSync("src-tauri/capabilities/default.json"));
+  assert.deepEqual(permissions.filter(permission => permission.startsWith("updater:")), ["updater:allow-check"]);
+});
+
+test("external GitHub Actions are pinned to immutable revisions", () => {
+  for (const file of fs.readdirSync(".github/workflows").filter(name => name.endsWith(".yml"))) {
+    const { jobs } = YAML.parse(fs.readFileSync(".github/workflows/" + file, "utf8"));
+    for (const job of Object.values(jobs)) {
+      for (const item of [job, ...(job.steps || [])]) {
+        if (!item.uses || item.uses.startsWith("./")) continue;
+        assert.match(item.uses, /@[0-9a-f]{40}$/, file + " → " + item.uses);
+      }
+    }
+  }
+});

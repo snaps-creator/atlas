@@ -20,6 +20,7 @@ mod maintenance;
 mod network_guard;
 mod windows;
 mod lan_policy;
+mod lan_trust;
 mod update_windows;
 mod update_user;
 mod update_bundle;
@@ -36,8 +37,7 @@ fn signed_manifest(manifest:&std::path::Path,signature:&std::path::Path)->Result
     let signature=String::from_utf8(update_integrity::read_bounded(signature,4096)?).map_err(|_|"Invalid manifest signature text")?;
     update_integrity::manifest(&bytes,&signature,&trust_key()?)
 }
-fn run()->Result<(),String> {
-    let args:Vec<String>=std::env::args().collect();
+fn run(args: &[String])->Result<(),String> {
     if args.len()==3 && args[1]=="--stamp-shortcut" {
         return shell_identity::stamp_shortcut(std::path::Path::new(&args[2]), &std::env::current_exe().map_err(|e|e.to_string())?);
     }
@@ -112,7 +112,17 @@ fn run()->Result<(),String> {
     }
     Err("Expected --protocol, --launch [--autostart], --activate <manifest> <manifest.sig>, --recover or --verify-package <manifest> <manifest.sig> <package>".into())
 }
-fn main(){if let Err(error)=run(){
+fn main(){
+    let mut args:Vec<String>=std::env::args().collect();
+    let nsis=args.get(1).is_some_and(|s|s=="--nsis-utf16");
+    if nsis { args.remove(1); }
+    if let Err(error)=run(&args){
     if std::env::args().any(|a|a=="--launch") || std::env::current_exe().ok().and_then(|p|p.file_name().map(|n|n.to_string_lossy().eq_ignore_ascii_case("Atlas.exe"))).unwrap_or(false) {update_launcher::record_failure(&error);}
-    eprintln!("{error}");std::process::exit(1);
+    if nsis {
+        // Unicode nsExec detects UTF-16LE. Keep native CLI consumers on UTF-8.
+        use std::io::Write;
+        let bytes:Vec<u8>=std::iter::once(0xfeffu16).chain(error.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        let _=std::io::stderr().write_all(&bytes);
+    } else { eprintln!("{error}"); }
+    std::process::exit(1);
 }}

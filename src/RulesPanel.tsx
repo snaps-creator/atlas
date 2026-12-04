@@ -141,9 +141,6 @@ export function RulesPanel({
   }
   return (
     <>
-      <div className="page-head">
-        <h1>Правила</h1>
-      </div>
       <div className="toolbar actions">
         {(
           [

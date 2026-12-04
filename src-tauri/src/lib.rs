@@ -1,4 +1,6 @@
 pub use session_cleanup::verify_desktop_owner;
+mod webview_policy;
+pub use webview_policy::create_main_window;
 mod applications;
 mod background_probe;
 mod broker;
@@ -21,6 +23,7 @@ mod resilient_selection;
 mod path_quality;
 mod model;
 mod network_guard;
+mod ipv6_filter;
 mod recovery;
 mod network_change;
 mod portable;
@@ -52,6 +55,8 @@ mod transfer_probe;
 mod incident_history;
 mod interface_evidence;
 mod lan_diagnostics;
+mod lan_trust;
+mod lan_recovery;
 mod lan_discovery;
 mod windows;
 pub mod shell_identity;
@@ -530,6 +535,12 @@ impl App {
                     .filter_map(|p| p.file_name().map(|v| v.to_string_lossy().to_string()))
                     .collect::<Vec<_>>()))
             }
+            "rules_prepare_remote" => {
+                let groups = serde_json::from_value(p["groups"].clone())
+                    .map_err(|_| "Некорректные правила выбранного ПК")?;
+                let result = portable::prepare_lan_import(groups, p["text"].as_str().ok_or("Нет YAML")?)?;
+                return Ok(json!({"groups": result.groups, "defaultRoute": result.default_route, "warnings": result.warnings}));
+            }
             "rules_preview" | "rules_apply" => {
                 let imported = portable::parse(p["text"].as_str().ok_or("Нет YAML")?)?;
                 let replace = p["replace"].as_bool().unwrap_or(false);
@@ -841,6 +852,16 @@ async fn request_inner(
             Ok(json!({"recorded":true}))
         }).await.map_err(|e|e.to_string())?;
     }
+    if action == "lan_recover_password" {
+        let lan = app.state::<lan_diagnostics::Lan>().inner().clone();
+        let window = app.get_webview_window("main").ok_or("Откройте главное окно Atlas")?;
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        let password = payload.as_ref().and_then(|p| p["password"].as_str()).ok_or("Введите новый пароль")?.to_owned();
+        return tauri::async_runtime::spawn_blocking(move || {
+            lan.recover_password(&password, || lan_recovery::confirm(hwnd))?;
+            Ok(Value::Null)
+        }).await.map_err(|e| e.to_string())?;
+    }
     if action.starts_with("lan_") {
         let lan=app.state::<lan_diagnostics::Lan>().inner().clone();
         return tauri::async_runtime::spawn_blocking(move || lan.command(&action,payload.unwrap_or(Value::Null)))
@@ -1042,33 +1063,27 @@ async fn request_inner(
         .map_err(|e| e.to_string())?;
     }
     if action == "diagnostics" {
-        let (settings, client) = {
+        let include_protection = payload.as_ref().is_some_and(|p| p["includeProtection"] == true);
+        let (settings, client, connected) = {
             let a = app.state::<published_state::ReadState>().get()?;
-            (a.settings.clone(), a.client.clone())
+            (a.settings.clone(), a.client.clone(), a.status == "Connected")
         };
         return tauri::async_runtime::spawn_blocking(move || {
-            Ok(json!(diagnostics::run(&settings, client)))
+            let checks = diagnostics::run(&settings, client);
+            if !include_protection { return Ok(json!(checks)); }
+            let protection = if connected { diagnostics::summarize_protection(&settings, &checks) }
+                else { json!({"secure":false,"detail":"Atlas не подключён.","checkedAt":0}) };
+            Ok(json!({"checks":checks,"protection":protection}))
         })
         .await
         .map_err(|e| e.to_string())?;
     }
     if action == "protection_status" {
-        let (settings, client) = {
-            let a = app.state::<published_state::ReadState>().get()?;
-            if a.status != "Connected" {
-                return Ok(json!({
-                    "secure": false,
-                    "detail": "Atlas не подключён.",
-                    "checkedAt": model::now()
-                }));
-            }
-            (a.settings.clone(), a.client.clone())
-        };
-        return tauri::async_runtime::spawn_blocking(move || {
-            Ok(diagnostics::protection_status(&settings, client))
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let state = app.state::<published_state::ReadState>().get()?;
+        if state.status != "Connected" {
+            return Ok(json!({"secure":false,"detail":"Atlas не подключён.","checkedAt":0}));
+        }
+        return Ok(diagnostics::protection_status(&state.settings));
     }
     if matches!(action.as_str(), "latency_state" | "latency_batch" | "latency") {
         let snapshot = app.state::<published_state::ReadState>().get()?;
@@ -1188,6 +1203,9 @@ fn remote_management(app: &tauri::AppHandle, request: &Value) -> Result<Value,St
             let groups:Vec<model::RuleGroup>=serde_json::from_value(request["payload"]["groups"].clone()).map_err(|_|"Некорректный список правил")?;
             if groups.len()>512 || groups.iter().map(|g|g.rules.len()).sum::<usize>()>20000 {return Err("Слишком много правил".into());}
             let mut settings=snapshot.settings.clone();settings.groups=groups;
+            if let Some(route) = request["payload"].get("defaultRoute") {
+                settings.default_route = serde_json::from_value(route.clone()).map_err(|_| "Некорректный маршрут по умолчанию")?;
+            }
             ("save",json!({"revision":revision,"settings":settings}))
         } else {
             let action=match operation {
@@ -1206,7 +1224,8 @@ fn remote_management(app: &tauri::AppHandle, request: &Value) -> Result<Value,St
     }
     let published=app.state::<published_state::PublishedState>().get();
     Ok(json!({"revision":published["revision"],"status":published["status"],
-        "groups":published["settings"]["groups"],"subscriptions":published["settings"]["subscriptions"]}))
+        "groups":published["settings"]["groups"],"defaultRoute":published["settings"]["defaultRoute"],
+        "subscriptions":published["settings"]["subscriptions"]}))
 }
 fn persist_window_hidden(app:&tauri::AppHandle,hidden:bool) {
     let visibility=app.state::<WindowVisibility>().0.clone();
@@ -1239,6 +1258,7 @@ pub fn run() {
             }
         }))
         .setup(|app| {
+            create_main_window(app)?;
             if let Some(window) = app.get_webview_window("main") {
                 let executable = std::env::current_exe()?;
                 shell_identity::window(window.hwnd()?.0 as isize, &executable).map_err(std::io::Error::other)?;

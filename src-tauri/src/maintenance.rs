@@ -1,4 +1,5 @@
-use std::{path::{Path, PathBuf}, ptr, time::{Duration, Instant}};
+use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
+use crate::update_service::{Access, Service};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
     System::{
@@ -8,12 +9,9 @@ use windows_sys::Win32::{
     },
 };
 const SYNCHRONIZE: u32 = 0x00100000;
-fn wide(value: &str) -> Vec<u16> { value.encode_utf16().chain(Some(0)).collect() }
 fn error(context: &str) -> String { format!("{context}: Windows {}", unsafe {GetLastError()}) }
 struct Handle(HANDLE);
 impl Drop for Handle { fn drop(&mut self) { unsafe {CloseHandle(self.0);} } }
-struct Service(SC_HANDLE);
-impl Drop for Service { fn drop(&mut self) { unsafe {CloseServiceHandle(self.0);} } }
 
 fn comparable(path: &Path) -> String {
     path.to_string_lossy().trim_start_matches(r"\\?\").replace('/', "\\").to_lowercase()
@@ -106,47 +104,13 @@ fn confirm_shutdown(signal_error: Option<String>, wait_exit: impl FnOnce() -> bo
 }
 
 fn service(root: &Path) -> Result<Option<Service>, String> {
-    unsafe {
-        let manager = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
-        if manager.is_null() {return Err(error("Open SCM"));}
-        let manager = Service(manager);
-        let raw = OpenServiceW(manager.0, wide("AtlasNetworkService").as_ptr(), SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_STOP);
-        if raw.is_null() {
-            return if GetLastError() == 1060 {Ok(None)} else {Err(error("Open Atlas service"))};
-        }
-        let service = Service(raw);
-        let mut size = 0;
-        QueryServiceConfigW(raw, ptr::null_mut(), 0, &mut size);
-        if size == 0 {return Err(error("Service config size"));}
-        let mut storage = vec![0usize; (size as usize + std::mem::size_of::<usize>()-1)/std::mem::size_of::<usize>()];
-        let config = storage.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
-        if QueryServiceConfigW(raw, config, size, &mut size) == 0 {return Err(error("Service config"));}
-        let address = (*config).lpBinaryPathName;
-        let mut len = 0;
-        while *address.add(len) != 0 {len+=1;}
-        let command = String::from_utf16_lossy(std::slice::from_raw_parts(address,len));
-        // Registration always quotes the EXE. Do not accept prefix matches or an
-        // unrelated service merely reusing Atlas' SCM name.
-        let expected = format!("\"{}\" --network-service", root.join("Atlas.Service.exe").display());
-        if !command.eq_ignore_ascii_case(&expected) {return Err("Atlas service belongs to another installation; files were not replaced".into());}
-        Ok(Some(service))
+    if !Service::exists()? { return Ok(None); }
+    let service = Service::open(Access::Quiesce)?;
+    let expected = crate::update_service::command(root)?;
+    if !service.configuration()?.binary.eq_ignore_ascii_case(&expected) {
+        return Err("Atlas service belongs to another installation; files were not replaced".into());
     }
-}
-fn stop_service(service: &Service) -> Result<(), String> {
-    unsafe {
-        let mut status: SERVICE_STATUS = std::mem::zeroed();
-        if QueryServiceStatus(service.0, &mut status) == 0 {return Err(error("Service status"));}
-        if status.dwCurrentState == SERVICE_STOPPED {return Ok(());}
-        if ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) == 0 && GetLastError() != 1062 {return Err(error("Stop service"));}
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if QueryServiceStatus(service.0, &mut status) == 0 {return Err(error("Service status"));}
-            if status.dwCurrentState == SERVICE_STOPPED {return Ok(());}
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        // The caller then terminates only exact verified installation images.
-        Ok(())
-    }
+    Ok(Some(service))
 }
 
 pub fn prepare(directory: &Path) -> Result<(), String> {
@@ -157,21 +121,17 @@ pub fn prepare(directory: &Path) -> Result<(), String> {
     let service = service(&root)?; // Validate ownership BEFORE changing anything.
     let _ = crate::network_guard::tun_identity(); // Keep exact driver evidence across teardown.
     stop_owned(&root, true)?; // Quiesce reconnect/start jobs before stopping service.
-    let graceful = service.as_ref().map(stop_service).transpose();
+    let graceful = service.as_ref().map(|service| service.stop(Duration::from_secs(3))).transpose();
     stop_owned(&root, false)?;
     // A worker may have been spawned just before its parent received termination.
     // With the service and desktop gone, a second snapshot is now stable.
     stop_owned(&root, false)?;
     if let Some(service) = &service {
-        unsafe {
-            let mut status: SERVICE_STATUS=std::mem::zeroed();
-            let deadline=Instant::now()+Duration::from_secs(2);
-            loop {
-                if QueryServiceStatus(service.0,&mut status)==0 {return Err(error("Verify service stopped"));}
-                if status.dwCurrentState==SERVICE_STOPPED {break;}
-                if Instant::now()>=deadline {return Err("Atlas service has not stopped; installation was not started".into());}
-                std::thread::sleep(Duration::from_millis(50));
-            }
+        let deadline=Instant::now()+Duration::from_secs(2);
+        loop {
+            if service.status()?.dwCurrentState==SERVICE_STOPPED {break;}
+            if Instant::now()>=deadline {return Err("Atlas service has not stopped; installation was not started".into());}
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
     // Even a failed graceful stop is recovered by verified handle termination.
@@ -198,7 +158,7 @@ pub fn prepare_transaction(roots:&[PathBuf])->Result<(),String> {
         for root in roots {stop_owned(root,true)?;stop_owned(root,false)?;}
         return prepare(roots.first().ok_or("Missing installation roots")?);
     }
-    let configuration=crate::update_service::Service::open(false)?.configuration()?;
+    let configuration=crate::update_service::Service::open(crate::update_service::Access::Inspect)?.configuration()?;
     let current=roots.iter().find(|root|crate::update_service::command(root).is_ok_and(|command|command.eq_ignore_ascii_case(&configuration.binary)))
         .ok_or("Atlas service image is outside this update transaction")?;
     for root in roots {stop_owned(root,true)?;}

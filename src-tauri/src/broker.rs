@@ -543,12 +543,25 @@ enum ExistingSessionAction { StartFresh, Attach, Reconcile, WaitForRecovery, Inc
 
 fn existing_session_action(configured: bool, core_running: bool, guard_owned: bool, settings_match: bool) -> ExistingSessionAction {
     match (configured, core_running, guard_owned, settings_match) {
-        (false, _, _, _) => ExistingSessionAction::StartFresh,
-        (true, true, _, true) => ExistingSessionAction::Attach,
-        (true, true, _, false) => ExistingSessionAction::Reconcile,
+        (false, _, true, _) => ExistingSessionAction::WaitForRecovery,
+        (false, _, false, _) => ExistingSessionAction::StartFresh,
+        (true, _, false, _) => ExistingSessionAction::Inconsistent,
+        (true, true, true, true) => ExistingSessionAction::Attach,
+        (true, true, true, false) => ExistingSessionAction::Reconcile,
         (true, false, true, _) => ExistingSessionAction::WaitForRecovery,
-        (true, false, false, _) => ExistingSessionAction::Inconsistent,
     }
+}
+
+fn recovery_budget_opens(attempts: &mut std::collections::VecDeque<Instant>, now: Instant) -> Option<Instant> {
+    let window = Duration::from_secs(600);
+    while attempts.front().is_some_and(|at| now.duration_since(*at) >= window) {
+        attempts.pop_front();
+    }
+    (attempts.len() >= 5).then(|| attempts[0] + window)
+}
+
+fn can_reattach(guard: bool, settings: bool, configured: bool) -> bool {
+    (guard && settings) || (!guard && !settings && !configured)
 }
 
 struct HealthState {
@@ -633,7 +646,7 @@ impl HealthState {
                     if !current { self.path_due=true; }
                     if current {
                         core.client().event(json!({"at":crate::model::now(),"kind":"uplink_path_checked","healthy":healthy}));
-                        if healthy==Some(false) { self.failures=3; }
+                        if healthy==Some(false) { recovery.request_path_check(); }
                         if healthy.is_none() {
                             self.path_due=true;
                             self.path_retry_at=Some(now+Duration::from_secs(5));
@@ -680,15 +693,9 @@ impl HealthState {
             }
         }
         if !*configured && settings.is_some() && self.retry_at.is_some_and(|t| now >= t) {
-            while self.attempts.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(600)) {
-                self.attempts.pop_front();
-            }
-            if self.attempts.len() >= 5 {
-                self.retry_at = None;
-                // Recovery is exhausted. The service loop exits and drops its
-                // dynamic WFP handle after stopping the owned core.
-                *settings = None;
-                *session_id = None;
+            if let Some(opens) = recovery_budget_opens(&mut self.attempts, now) {
+                // Throttle restarts while retaining the live guard and the user's connection intent.
+                self.retry_at = Some(opens);
                 return;
             }
             let Ok(_update_admission) = crate::update_lock::UpdateLock::admit_session() else { return; };
@@ -761,14 +768,16 @@ impl Controller {
 // Read-only: a healthy connection survives Wi-Fi roaming and DNS renewal.
 // A failed path enters the existing protected, bounded recovery state machine.
 fn selected_path_responds(client: &crate::core::ApiClient, selected: &str) -> Option<bool> {
-    let name=if matches!(selected,"AUTO"|"FAILOVER") {
-        match client.api("GET",&format!("/proxies/{selected}"),None) {
-            Ok(value) => value["now"].as_str()?.to_owned(),
-            Err(_)=>return None,
-        }
-    } else { selected.to_owned() };
+    let name=selected_member(client,selected)?;
     path_verdict(crate::latency::ENDPOINTS.iter().map(|endpoint|
         crate::latency::verified_probe(client,&name,endpoint)))
+}
+
+fn selected_member(client: &crate::core::ApiClient, selected: &str) -> Option<String> {
+    if matches!(selected,"AUTO"|"FAILOVER") {
+        let group=client.api("GET",&format!("/proxies/{selected}"),None).ok()?;
+        group["now"].as_str().map(str::to_owned)
+    } else { Some(selected.to_owned()) }
 }
 
 fn path_verdict(results: impl IntoIterator<Item=Result<Value,String>>) -> Option<bool> {
@@ -785,7 +794,8 @@ fn path_verdict(results: impl IntoIterator<Item=Result<Value,String>>) -> Option
     if failures>=2 && !uncertain { Some(false) } else { None }
 }
 
-fn confirm_route(client: &crate::core::ApiClient, directory: &std::path::Path, settings: &Settings, controls: &[&str]) -> Result<Option<String>, String> {
+pub(super) fn confirm_route(client: &crate::core::ApiClient, directory: &std::path::Path, settings: &Settings, controls: &[&str]) -> Result<Option<String>, String> {
+    if settings.routing_mode==crate::model::RoutingMode::Direct {return Ok(None);}
     let runtime_settings=crate::transport_guard::runtime_settings(settings);
     let settings=&runtime_settings;
     let proxies = client.api("GET", "/proxies", None)?;
@@ -811,6 +821,18 @@ fn confirm_route(client: &crate::core::ApiClient, directory: &std::path::Path, s
         return Err("Ядро не подтвердило выбор проверенного узла".into());
     }
     Ok(Some(candidate.to_owned()))
+}
+// At initial connection the guard and TUN are already installed. Validate the
+// concrete selection locally, then let the service monitor certify delivery.
+pub(super) fn protected_start(client:&crate::core::ApiClient,directory:&std::path::Path,settings:&Settings)->Result<(),String>{
+    if settings.routing_mode==crate::model::RoutingMode::Direct {return Ok(());}
+    let group=&settings.selected;
+    let root=client.api("GET","/proxies/ATLAS",None)?;
+    let inner=if matches!(group.as_str(),"AUTO"|"FAILOVER"){client.api("GET",&format!("/proxies/{group}"),None)?["now"].clone()}else{json!(group)};
+    if root["now"]==*group && inner.as_str().is_some_and(|name|client.transfer_target(name).is_some()) {
+        return Ok(());
+    }
+    confirm_route(client,directory,settings,&crate::latency::ENDPOINTS).map(|_|())
 }
 fn confirm_session(core: &mut Core, guard: &network_guard::Guard, settings: &Settings) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -910,6 +932,10 @@ fn run_channel(mut pipe: File, state: &mut Controller, desktop_owner_pid: u32) -
         let payload = &request["payload"];
         let core_started=Instant::now();
         let result: Result<Value, String> = (|| match op {
+            "ipv6_block_id" => {
+                if !*configured || !core.running() { return Ok(Value::Null); }
+                Ok(json!(crate::ipv6_filter::active_block(&core.binary)))
+            }
             "support_snapshot" => {
                 let id = queries.start(false, |_| crate::support_report::privileged_snapshot().map(|text| json!({"text":text})))?;
                 Ok(json!({"id":id}))
@@ -1060,7 +1086,7 @@ fn run_channel(mut pipe: File, state: &mut Controller, desktop_owner_pid: u32) -
                         Err(_) => thread::sleep(Duration::from_millis(100)),
                     }
                 }
-                if let Err(error) = confirm_route(&core.client(), &core.directory, &s, &crate::latency::ENDPOINTS) {
+                if let Err(error) = protected_start(&core.client(), &core.directory, &s) {
                         explicit_stop = true;
                         return abandon_session(core, guard, configured, active_settings,
                             format!("Путь через сервер не подтверждён: {error}"));
@@ -1087,7 +1113,11 @@ fn run_channel(mut pipe: File, state: &mut Controller, desktop_owner_pid: u32) -
                 // Health policy changes must not reload Mihomo or recreate TUN.
                 if previous.selected == s.selected
                     && crate::config::generate(&previous, "compare")? == crate::config::generate(&s, "compare")? {
-                    recovery.configuration_changed();
+                    if previous.auto_search_ping_ms != s.auto_search_ping_ms {
+                        recovery.latency_policy_changed(&s);
+                    } else {
+                        recovery.configuration_changed();
+                    }
                     *active_settings = Some(s);
                     return Ok(json!({"running":true,"policyUpdated":true}));
                 }
@@ -1125,9 +1155,10 @@ fn run_channel(mut pipe: File, state: &mut Controller, desktop_owner_pid: u32) -
                     .map(|name| format!("/proxies/{}/delay", crate::latency::encode_name(name)))).collect();
                 queries.selection_changed(&node_paths);
                 *network_epoch = network_epoch.wrapping_add(1);
-                recovery.invalidate();
                 let previous = settings.selected.clone();
+                let before = selected_member(&core.client(), &previous);
                 if let Err(error) = core.select(name) {
+                    recovery.invalidate();
                     let rollback = core.select(&previous);
                     if let Err(rollback_error) = rollback {
                         explicit_stop = true;
@@ -1137,13 +1168,20 @@ fn run_channel(mut pipe: File, state: &mut Controller, desktop_owner_pid: u32) -
                     return Err(format!("Команда выбора не подтверждена: {error}; прежний маршрут восстановлен"));
                 }
                 settings.selected = name.to_owned();
+                let after = selected_member(&core.client(), name);
+                recovery.selection_committed(before, after);
                 // Selection acknowledges the local selector, not remote reachability.
                 // The existing asynchronous health monitor measures the new node.
                 // Waiting for URL tests here monopolizes the IPC channel and makes
                 // unrelated node tests fail with "service busy". WFP is unchanged.
                 Ok(json!({}))
             }
-            "recovery_status" => Ok(recovery.status()),
+            "recovery_status" => {
+                let mut result = recovery.status();
+                result["networkEpoch"] = json!(*network_epoch);
+                result["sessionId"] = json!(session_id.as_ref().map(ToString::to_string));
+                Ok(result)
+            },
             "recovery_refresh_result" => Ok(json!({"accepted":recovery.refresh_finished(
                 payload["ticket"].as_str().unwrap_or(""),payload["success"]==true,&core.client())})),
             "status" => {
@@ -1218,7 +1256,7 @@ fn run_channel(mut pipe: File, state: &mut Controller, desktop_owner_pid: u32) -
         if send(&mut pipe, &reply).is_err() {
             break;
         }
-        if explicit_stop || (active_settings.is_some() && !*configured) {
+        if explicit_stop {
             break;
         }
     }
@@ -1226,7 +1264,7 @@ fn run_channel(mut pipe: File, state: &mut Controller, desktop_owner_pid: u32) -
     // window. Its authenticated desktop observer still controls its lifetime.
     queries.invalidate();
     core.continue_running = None;
-    Ok(!explicit_stop && ((*configured && guard.is_some()) || (!*configured && guard.is_none())))
+    Ok(!explicit_stop && can_reattach(guard.is_some(), active_settings.is_some(), *configured))
 }
 
 struct ClientAdmission { deadline: Instant }
@@ -1324,11 +1362,11 @@ pub fn serve_service() -> Result<(), String> {
             let file = File::from_raw_handle(handle);
             match run_channel(file, &mut state, client_pid) {
                 Ok(true) => {
-                    admission = ClientAdmission::new(state.session.configured,Instant::now());
+                    admission = ClientAdmission::new(state.session.guard.is_some(),Instant::now());
                     continue;
                 },
                 Ok(false) => channel_result = Ok(()),
-                Err(error) if state.session.configured && state.session.guard.is_some() => {
+                Err(error) if state.session.guard.is_some() && state.session.active_settings.is_some() => {
                     // An authenticated client's failed reply/reconciliation is
                     // recoverable while the independent session owner survives.
                     state.session.core.continue_running=None;
@@ -1414,8 +1452,8 @@ mod tests {
                         delays+=1;
                         if delays==1 { (504,json!({"message":"timeout"})) } else { (200,json!({"delay":30})) }
                     } else {
-                        assert!(request.starts_with("GET /proxies "));
-                        (200,json!({"proxies":{"fixture":{"extra":{format!("{}?atlas_probe=1",crate::latency::SECONDARY_URL):{"alive":true}}}}}))
+                        assert!(request.starts_with("GET /proxies/fixture "));
+                        (200,json!({"name":"fixture","type":"Socks5","extra":{format!("{}?atlas_probe=1",crate::latency::SECONDARY_URL):{"alive":true}}}))
                     };
                 let body=body.to_string();
                 write!(stream,"HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
@@ -1445,10 +1483,38 @@ mod tests {
     #[test]
     fn reconnect_reattaches_reconciles_or_waits_without_treating_own_tun_as_competing() {
         assert_eq!(existing_session_action(false, false, false, false), ExistingSessionAction::StartFresh);
+        assert_eq!(existing_session_action(false, false, true, true), ExistingSessionAction::WaitForRecovery);
         assert_eq!(existing_session_action(true, true, true, true), ExistingSessionAction::Attach);
         assert_eq!(existing_session_action(true, true, true, false), ExistingSessionAction::Reconcile);
         assert_eq!(existing_session_action(true, false, true, false), ExistingSessionAction::WaitForRecovery);
         assert_eq!(existing_session_action(true, false, false, false), ExistingSessionAction::Inconsistent);
+        assert_eq!(existing_session_action(true, true, false, true), ExistingSessionAction::Inconsistent);
+    }
+
+    #[test]
+    fn protected_pause_keeps_owner_admission_and_only_delays_restarts_at_the_budget() {
+        let start = Instant::now();
+        let mut attempts = (0..5).map(|i| start + Duration::from_secs(i * 5)).collect();
+        assert!(can_reattach(true, true, false));
+        assert!(!can_reattach(true, false, false));
+        assert!(!can_reattach(false, true, true));
+        let opens = recovery_budget_opens(&mut attempts, start + Duration::from_secs(30)).unwrap();
+        assert_eq!(opens, start + Duration::from_secs(600));
+        assert_eq!(recovery_budget_opens(&mut attempts, opens), None);
+        assert_eq!(attempts.len(), 4);
+
+        // Exercise the service tick without starting an engine or installing host WFP filters.
+        let mut health = HealthState { retry_at: Some(start), attempts: [start; 5].into(), ..Default::default() };
+        let mut intent = Some(Settings::default());
+        let previous_id = uuid::Uuid::new_v4();
+        let mut session_id = Some(previous_id);
+        let mut unused_core = Core::new(PathBuf::new(), PathBuf::new());
+        health.tick(&mut unused_core, &mut false, &mut None, &mut intent, &mut Default::default(),
+            &mut None, &mut Default::default(), &mut session_id, &mut 0, 0);
+        assert!(intent.is_some());
+        assert_eq!(session_id, Some(previous_id));
+        assert_eq!(health.retry_at, Some(opens));
+        assert!(unused_core.child.is_none());
     }
 
     #[test]

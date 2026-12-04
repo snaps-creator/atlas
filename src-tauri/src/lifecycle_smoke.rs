@@ -13,6 +13,7 @@ pub fn run(directory: &Path) -> Result<(), String> {
     context.config_mut().identifier=id;
     context.config_mut().app.windows[0].title="Atlas isolated lifecycle fixture".into();
     context.config_mut().app.windows[0].visible=false;
+    context.config_mut().app.windows[0].create=true;
     context.config_mut().app.windows[0].url=tauri::WebviewUrl::External("about:blank".parse().unwrap());
     let root=directory.to_path_buf();
     tauri::Builder::default()

@@ -147,28 +147,29 @@ export function RuleChecks({
   return (
     <section className="rule-checks">
       <h2>Проверка правил</h2>
-      <button
-        disabled={
-          !connected ||
-          checking ||
-          !settings?.groups.some((g) => g.enabled && g.rules.length)
-        }
-        onClick={() => void checkRules()}
-      >
-        {checking ? "Проверка…" : "Проверить правила"}
-      </button>
-      <button
-        disabled={!checking && !checkedAt && !error}
-        onClick={() => {
-          generation.current++;
-          active.current = false;
-          setChecking(false);
-          setChecks({});
-          setCheckedAt(null);
-          setError("");
-        }}
-        style={{ marginLeft: 8 }}
-      >Очистить</button>
+      <div className="actions">
+        <button
+          disabled={
+            !connected ||
+            checking ||
+            !settings?.groups.some((g) => g.enabled && g.rules.length)
+          }
+          onClick={() => void checkRules()}
+        >
+          {checking ? "Проверка…" : "Проверить правила"}
+        </button>
+        <button
+          disabled={!checking && !checkedAt && !error}
+          onClick={() => {
+            generation.current++;
+            active.current = false;
+            setChecking(false);
+            setChecks({});
+            setCheckedAt(null);
+            setError("");
+          }}
+        >Очистить</button>
+      </div>
       {checkedAt && <p>Проверка по запросу в {checkedAt}</p>}
       {error && (
         <p role="alert" className="error">

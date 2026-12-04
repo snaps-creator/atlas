@@ -13,6 +13,7 @@ mod multi_client_tests;
 #[path = "selector_state.rs"]
 pub(crate) mod selector_state;
 pub struct Core {
+    transfer: std::sync::Arc<crate::transfer_probe::Route>,
     probes: std::sync::Arc<std::sync::Mutex<crate::probe_state::State>>,
     pub continue_running: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub binary: PathBuf,
@@ -49,6 +50,7 @@ impl Core {
     }
     pub fn new(binary: PathBuf, directory: PathBuf) -> Self {
         Self {
+            transfer: Default::default(),
             probes: Default::default(),
             continue_running: None,
             binary,
@@ -119,7 +121,7 @@ impl Core {
         self.validate_mapped(&prepared.settings)
     }
     fn validate_mapped(&self, s: &Settings) -> Result<PathBuf, String> {
-        let yaml = config::generate(s, &self.secret)?;
+        let yaml = config::generate_with_probe(s, &self.secret, Some(&self.transfer))?;
         let yaml=if s.servers().iter().any(|n|n["atlas-xray-bridge"]==true) {
             let mut doc: Value=serde_yaml::from_str(&yaml).map_err(|e|e.to_string())?;
             let path=self.binary.with_file_name("Atlas.Xray.exe");
@@ -187,8 +189,9 @@ impl Core {
     }
     pub fn client(&self) -> ApiClient {
         ApiClient {
+            transfer: self.transfer.clone(),
             #[cfg(test)]
-            fixture_tunnel_endpoint: None,
+            fixture_controls: None,
             probes: self.probes.clone(),
             secret: self.secret.clone(),
             controller_port: self.ports[1],
@@ -552,11 +555,37 @@ impl Core {
     pub fn select(&self, name: &str) -> Result<(), String> {
         if let Some(broker) = &self.broker {
             broker.call_cancellable("select", json!({"name":name}), self.continue_running.as_deref())?;
-        } else {
-            self.api("PUT", "/proxies/ATLAS", Some(json!({"name":name})))?;
-            if self.api("GET", "/proxies/ATLAS", None)?["now"] != name {
-                return Err("Ядро не подтвердило выбранный сервер".into());
-            }
+            return Ok(());
+        }
+        if !matches!(name, "AUTO" | "FAILOVER") { return self.set_selector("ATLAS", name); }
+        let top = self.api("GET", "/proxies/ATLAS", None)?;
+        let previous = top["now"].as_str().ok_or("Ядро не вернуло текущий маршрут")?;
+        if previous == name { return Ok(()); }
+        let active = if matches!(previous, "AUTO" | "FAILOVER") {
+            self.api("GET", &format!("/proxies/{previous}"), None)?["now"]
+                .as_str().ok_or("Ядро не вернуло текущий узел группы")?.to_owned()
+        } else { previous.to_owned() };
+        let group = self.api("GET", &format!("/proxies/{name}"), None)?;
+        let saved = group["now"].as_str().ok_or("Ядро не вернуло узел автоматической группы")?;
+        let handoff = saved != active && self.client().transfer_target(&active).is_some() &&
+            group["all"].as_array().is_some_and(|nodes| nodes.iter().any(|node| node.as_str() == Some(active.as_str())));
+        // Prepare the inactive selector before routing application traffic through it.
+        let result = (|| {
+            if handoff { self.set_selector(name, &active)?; }
+            self.set_selector("ATLAS", name)
+        })();
+        if let Err(error) = result {
+            self.set_selector("ATLAS", previous).map_err(|rollback| format!("{error}. Откат выбора: {rollback}"))?;
+            if handoff { self.set_selector(name, saved).map_err(|rollback| format!("{error}. Откат группы: {rollback}"))?; }
+            return Err(error);
+        }
+        Ok(())
+    }
+    fn set_selector(&self, group: &str, member: &str) -> Result<(), String> {
+        let path = format!("/proxies/{group}");
+        self.api("PUT", &path, Some(json!({"name":member})))?;
+        if self.api("GET", &path, None)?["now"] != member {
+            return Err(format!("Ядро не подтвердило выбранный узел группы {group}"));
         }
         Ok(())
     }
@@ -685,6 +714,36 @@ fn controller_timeout(method: &str, path: &str, body: Option<&Value>) -> Duratio
         && body.is_some_and(|value| value["tun"]["enable"] == false) {
         1
     } else { 3 })
+}
+
+fn validate_node_health(proxy: &Value, target: &str, control: &str) -> Result<(), String> {
+    if proxy["name"].as_str()!=Some(target) {
+        return Err("ROUTE: ядро вернуло данные другого узла".into());
+    }
+    match proxy["type"].as_str() {
+        Some(kind) if !kind.trim().is_empty() && proxy.get("now").is_none()
+            && !matches!(kind, "Direct"|"Reject"|"RejectDrop"|"Pass"|"Compatible"|"Selector"|"URLTest"|"Fallback"|"LoadBalance"|"Relay") => {}
+        _ => return Err("ROUTE: ядро не подтвердило тип конкретного прокси".into()),
+    }
+    if proxy["extra"][control]["alive"] != true {
+        return Err("RESPONSE: Контрольный URL не подтвердил ожидаемый HTTP 204".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn health_evidence_requires_a_concrete_node_type_and_the_exact_control() {
+    let good=json!({"name":"node","type":"Socks5","extra":{"fixture":{"alive":true}}});
+    assert!(validate_node_health(&good,"node","fixture").is_ok());
+    assert!(validate_node_health(&good,"other","fixture").is_err());
+    assert!(validate_node_health(&good,"node","other").is_err());
+    for kind in [Value::Null,json!(""),json!(" "),json!("Direct"),json!("LoadBalance"),json!("RejectDrop")] {
+        let mut node=good.clone();node["type"]=kind;
+        assert!(validate_node_health(&node,"node","fixture").is_err());
+    }
+    let mut group=good;group["now"]=json!("fixture");
+    assert!(validate_node_health(&group,"node","fixture").is_err());
 }
 
 #[cfg(test)]
@@ -1239,8 +1298,9 @@ mod integration_tests {
 
 #[derive(Clone)]
 pub struct ApiClient {
+    pub(crate) transfer: std::sync::Arc<crate::transfer_probe::Route>,
     #[cfg(test)]
-    fixture_tunnel_endpoint: Option<String>,
+    fixture_controls: Option<[String;2]>,
     probes: std::sync::Arc<std::sync::Mutex<crate::probe_state::State>>,
     controller_port: u16,
     mixed_port: u16,
@@ -1272,19 +1332,27 @@ impl ApiClient {
     }
     #[cfg(test)]
     pub(crate) fn loopback_fixture(port: u16) -> Self {
-        Self { fixture_tunnel_endpoint:None, controller_port:port, mixed_port:port, secret:String::new(), broker:None, logs:Default::default(), probes:Default::default() }
+        Self { transfer:std::sync::Arc::new(crate::transfer_probe::Route::fixture(port)), fixture_controls:None, controller_port:port, mixed_port:port, secret:String::new(), broker:None, logs:Default::default(), probes:Default::default() }
     }
     #[cfg(test)]
-    pub(crate) fn with_fixture_tunnel_endpoint(mut self, endpoint: &str) -> Self {
-        self.fixture_tunnel_endpoint=Some(endpoint.to_owned());self
+    pub(crate) fn with_controls(mut self, first:&str, second:&str) -> Self {
+        self.fixture_controls=Some([first.into(),second.into()]);self
+    }
+    pub(crate) fn monitor_control(&self, index:usize) -> &str {
+        #[cfg(test)]
+        if let Some(controls)=&self.fixture_controls {return &controls[index];}
+        crate::latency::ENDPOINTS[index]
+    }
+    pub(crate) fn display_control(&self) -> &str {
+        #[cfg(test)]
+        if let Some(controls)=&self.fixture_controls {return &controls[0];}
+        crate::latency::DISPLAY_URL
     }
     pub(crate) fn recovery_command(&self, op: &str, value: Value) -> Result<Value,String> {
         self.broker.as_ref().ok_or("Нет службы восстановления")?.call(op,value)
     }
     /// Real HTTP traffic through the live mixed listener, distinct from node RTT.
     pub(crate) fn tunnel_responds(&self, timeout: u64) -> bool {
-        #[cfg(test)]
-        if let Some(endpoint)=&self.fixture_tunnel_endpoint {return self.tunnel_responds_at(endpoint,timeout);}
         self.tunnel_responds_at(crate::latency::TUNNEL_URL, timeout)
             || self.tunnel_responds_at(crate::latency::SECONDARY_URL, timeout)
     }
@@ -1307,6 +1375,8 @@ impl ApiClient {
         self.probes.lock().unwrap().connection_failed(name,transport);
     }
     pub(crate) fn event(&self, value: Value) {
+        #[cfg(test)]
+        crate::probe_integration_tests::failover_timeline::observe_event(&value);
         // Service-side events travel through the existing authenticated logs pipe.
         if let Ok(mut logs) = self.logs.lock() {
             logs.push_back(format!("ATLAS_EVENT {}", value));
@@ -1325,6 +1395,17 @@ impl ApiClient {
             }
         }
         Err("No privileged service session; WFP evidence unavailable".into())
+    }
+    pub(crate) fn recovery_log_delta(&self, last: Option<&str>) -> Option<(Vec<String>, Option<String>)> {
+        let logs=self.logs.lock().ok()?;
+        let start=last.and_then(|mark|logs.iter().rposition(|line|line==mark)).map_or(0,|n|n+1);
+        let fresh=logs.range(start..).filter(|line|!line.starts_with("ATLAS_EVENT")).cloned().collect();
+        Some((fresh,logs.back().cloned()))
+    }
+    pub(crate) fn active_flow_stalled(&self, name: Option<&str>, now: Instant) -> bool {
+        let Ok(mut state)=self.probes.lock() else {return false};
+        state.progress.select(name);
+        state.progress.take_signal(now)
     }
     pub fn logs(&self) -> Result<Vec<String>, String> {
         if let Some(b) = &self.broker {
@@ -1405,14 +1486,11 @@ impl ApiClient {
             let path=format!("/proxies/{}/delay?timeout={timeout}&expected=204&url={}",
                 crate::latency::encode_name(&target),crate::latency::encode_name(&control));
             let response=self.controller_api("GET",&path,None,cancelled)?;
-            let proxies=self.controller_api("GET","/proxies",None,cancelled)?;
-            let proxy=&proxies["proxies"][&target];
-            if proxy.get("now").is_some() || matches!(proxy["type"].as_str(),Some("Direct"|"Reject"|"Selector"|"URLTest"|"Fallback")) {
-                return Err("ROUTE: ядро использовало группу или DIRECT".into());
-            }
-            if proxy["extra"][&control]["alive"] != true {
-                return Err("RESPONSE: Контрольный URL не подтвердил ожидаемый HTTP 204".into());
-            }
+            // Each completed measurement needs the selected node's own evidence.
+            // Asking for the full catalog here serializes it once for every node.
+            let node_path=format!("/proxies/{}",crate::latency::encode_name(&target));
+            let proxy=self.controller_api("GET",&node_path,None,cancelled)?;
+            validate_node_health(&proxy,&target,&control)?;
             response["delay"].as_u64().ok_or("Ядро не вернуло задержку".into())
         })();
         let quick=params.get("atlas_quick").is_some_and(|value|value=="1");
@@ -1421,7 +1499,16 @@ impl ApiClient {
         } else {self.probes.lock().unwrap().finish(&ticket,&result)?};
         Ok(json!({"delay":record["delay"],"atlasProbe":record}))
     }
-    fn controller_api(&self, method: &str, path: &str, body: Option<Value>,
+    pub(crate) fn transfer_target(&self, name: &str) -> Option<(u64, String, bool)> {
+        self.probes.lock().ok()?.transfer_target(name)
+    }
+    pub(crate) fn display_error_at(&self, name: &str) -> Option<u64> {
+        self.probes.lock().ok()?.display_error_at(name)
+    }
+    pub(crate) fn display_timeout_age(&self, name: &str) -> Option<Duration> {
+        self.probes.lock().ok()?.display_timeout_age(name)
+    }
+    pub(crate) fn controller_api(&self, method: &str, path: &str, body: Option<Value>,
         cancelled: Option<&std::sync::atomic::AtomicBool>) -> Result<Value, String> {
         // Service-owned scheduled probes and desktop-submitted probes share
         // one bounded admission gate before the network timeout starts.
@@ -1433,6 +1520,9 @@ impl ApiClient {
         }
         // Reuse connections to the local controller across status/traffic polls.
         // Authentication remains per request, so sessions never share credentials.
+        let flow_ticket=if method=="GET" && path=="/connections" {
+            self.probes.lock().ok().and_then(|s|s.progress.ticket()).map(|epoch|(epoch,Instant::now()))
+        } else {None};
         static HTTP: std::sync::OnceLock<Result<reqwest::blocking::Client, String>> =
             std::sync::OnceLock::new();
         let client = HTTP.get_or_init(|| reqwest::blocking::Client::builder()
@@ -1473,11 +1563,23 @@ impl ApiClient {
             }
             return Err(format!("Mihomo API: HTTP {}", status.as_u16()));
         }
+        if path == "/connections?atlas_sample=1" {
+            use std::io::Read;
+            let limit = 256 * 1024;
+            let mut sample = Vec::new();
+            response.take(limit + 1).read_to_end(&mut sample).map_err(|_| "Connection sample unavailable")?;
+            if sample.len() as u64 > limit { return Ok(Value::Null); }
+            return serde_json::from_slice(&sample).map_err(|_| "Invalid connection sample".into());
+        }
         let bytes = response.bytes().map_err(|_| "Ошибка чтения API")?;
         if bytes.is_empty() {
             Ok(json!({}))
         } else {
-            serde_json::from_slice(&bytes).map_err(|_| "Некорректный ответ Mihomo API".into())
+            let value=serde_json::from_slice(&bytes).map_err(|_| "Некорректный ответ Mihomo API".to_owned())?;
+            if let Some((ticket,started))=flow_ticket {
+                if let Ok(mut state)=self.probes.lock(){state.progress.observe(ticket,started,&value);}
+            }
+            Ok(value)
         }
     }
 }

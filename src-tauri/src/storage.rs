@@ -1,4 +1,7 @@
 use crate::model::Settings;
+#[cfg(test)]
+#[path = "../../audit/atlas-security-reliability/subscribed_routes.rs"]
+mod subscription_audit;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 #[repr(C)]
@@ -284,7 +287,7 @@ impl Store {
         }
         tx.execute(
             "INSERT INTO backups(created,payload) SELECT ?1,payload FROM state WHERE id=1",
-            params![crate::model::now()],
+            params![i64::try_from(crate::model::now()).map_err(|_| "Backup timestamp exceeds SQLite INTEGER")?],
         )
         .map_err(|e| e.to_string())?;
         tx.execute("INSERT INTO state(id,payload) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",params![data]).map_err(|e|e.to_string())?;

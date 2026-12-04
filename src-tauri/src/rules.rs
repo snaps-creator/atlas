@@ -287,6 +287,29 @@ pub fn import(text: &str) -> Result<Import, String> {
 mod tests {
     use super::*;
     #[test]
+    fn generated_domain_imports_preserve_routes_and_default() {
+        let mut state = 20261202u32;
+        for _ in 0..1024 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let action = ["DIRECT", "REJECT", "VPN"][(state % 3) as usize];
+            let domain = format!("node-{state}.example.test");
+            let input = format!("rules: ['DOMAIN,{domain},{action}', 'MATCH,DIRECT']");
+            let imported = import(&input).unwrap();
+            let settings = Settings {
+                groups: imported.groups,
+                default_route: imported.default_route.unwrap(),
+                ..Settings::default()
+            };
+            let output = compile(&settings).unwrap();
+            let expected = match action {
+                "VPN" => Route::Proxy.target(),
+                "REJECT" => Route::Block.target(),
+                _ => Route::Direct.target(),
+            };
+            assert_eq!(output, [format!("DOMAIN,{domain},{expected}"), "MATCH,DIRECT".into()]);
+        }
+    }
+    #[test]
     fn order_independent_specificity_and_duplicates() {
         let mut s = Settings::default();
         s.groups=import("rules: ['DOMAIN-SUFFIX,example.com,DIRECT','PROCESS-NAME,Telegram.exe,VPN','DOMAIN,chat.example.com,VPN','DOMAIN,chat.example.com,VPN']").unwrap().groups;

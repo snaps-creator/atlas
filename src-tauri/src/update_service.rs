@@ -5,7 +5,36 @@ use std::{path::Path, ptr};
 use windows_sys::Win32::System::Services::*;
 type Result<T> = std::result::Result<T, String>;
 fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(Some(0)).collect()}
-fn error()->String{format!("Updater SCM operation failed: {}",std::io::Error::last_os_error())}
+fn scm_error(operation: &str, error: std::io::Error) -> String {
+    if error.raw_os_error() == Some(5) {
+        return format!("AtlasNetworkService: {operation}. Windows отказала в доступе (код 5). Запустите установщик от имени администратора. Если он уже запущен с повышенными правами, попросите администратора проверить разрешения службы.");
+    }
+    format!("AtlasNetworkService: {operation}: {error}")
+}
+
+#[derive(Clone, Copy)]
+pub enum Access { Inspect, Resume, Quiesce, Switch }
+
+impl Access {
+    fn rights(self) -> u32 {
+        let common = SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS;
+        match self {
+            Self::Inspect => common,
+            Self::Resume => common | SERVICE_START,
+            Self::Quiesce => common | SERVICE_STOP,
+            Self::Switch => common | SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP,
+        }
+    }
+
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Inspect => "чтение конфигурации службы",
+            Self::Resume => "открытие службы для запуска",
+            Self::Quiesce => "открытие службы для остановки",
+            Self::Switch => "открытие службы для обновления конфигурации",
+        }
+    }
+}
 struct Handle(SC_HANDLE);
 impl Drop for Handle{fn drop(&mut self){unsafe{CloseServiceHandle(self.0);}}}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
@@ -30,29 +59,89 @@ pub fn command(root:&Path)->Result<String>{
     let normal=Path::new(text.trim_start_matches(r"\\?\"));
     Ok(format!("\"{}\" --network-service",normal.join("Atlas.Service.exe").display()))
 }
-pub struct Service(Handle);
+pub struct Service(Handle, bool);
+
+// The installed service grants interactive users query-status and start. Its
+// machine-owned registration is also readable (as used by update_launcher).
+// A switch still requires SCM rights and authoritative SCM configuration.
+fn registered_configuration() -> Result<Configuration> {
+    use winreg::{RegKey,enums::{HKEY_LOCAL_MACHINE,KEY_QUERY_VALUE},types::FromRegValue};
+    fn optional<T: FromRegValue + Default>(key: &RegKey, name: &str) -> std::io::Result<T> {
+        match key.get_value(name) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+            result => result,
+        }
+    }
+    let read = || -> std::io::Result<Configuration> {
+        let key = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
+            r"SYSTEM\CurrentControlSet\Services\AtlasNetworkService", KEY_QUERY_VALUE)?;
+        let mut dependencies: Vec<String> = optional(&key,"DependOnService")?;
+        let groups: Vec<String> = optional(&key,"DependOnGroup")?;
+        dependencies.extend(groups.into_iter().map(|group| format!("+{group}")));
+        Ok(Configuration {
+            binary:key.get_value("ImagePath")?, service_type:key.get_value("Type")?,
+            start_type:key.get_value("Start")?, error_control:key.get_value("ErrorControl")?,
+            account:key.get_value("ObjectName")?, display:key.get_value("DisplayName")?,
+            group:optional(&key,"Group")?, dependencies, tag:optional(&key,"Tag")?,
+        })
+    };
+    read().map_err(|e| scm_error("чтение регистрации службы",e))
+}
 impl Service {
     pub fn exists()->Result<bool>{unsafe{
         let manager=Handle(OpenSCManagerW(ptr::null(),ptr::null(),SC_MANAGER_CONNECT));
-        if manager.0.is_null(){return Err(error());}
+        if manager.0.is_null(){return Err(scm_error("подключение к диспетчеру служб",std::io::Error::last_os_error()));}
         let handle=OpenServiceW(manager.0,wide("AtlasNetworkService").as_ptr(),SERVICE_QUERY_STATUS);
         if !handle.is_null(){drop(Handle(handle));return Ok(true);}
         let code=std::io::Error::last_os_error();
-        if code.raw_os_error()==Some(1060){Ok(false)}else{Err(format!("Cannot inspect Atlas service: {code}"))}
+        if code.raw_os_error()==Some(1060){Ok(false)}else{Err(scm_error("проверка наличия службы",code))}
     }}
-    pub fn open(writable:bool)->Result<Self>{unsafe{
+    pub fn open(access:Access)->Result<Self>{unsafe{
         let manager=Handle(OpenSCManagerW(ptr::null(),ptr::null(),SC_MANAGER_CONNECT));
-        if manager.0.is_null(){return Err(error());}
-        let rights=SERVICE_QUERY_CONFIG|SERVICE_QUERY_STATUS|if writable{SERVICE_CHANGE_CONFIG|SERVICE_START|SERVICE_STOP}else{0};
+        if manager.0.is_null(){return Err(scm_error("подключение к диспетчеру служб",std::io::Error::last_os_error()));}
+        let rights=access.rights();
         let handle=OpenServiceW(manager.0,wide("AtlasNetworkService").as_ptr(),rights);
-        if handle.is_null(){return Err(error());}Ok(Self(Handle(handle)))
+        if !handle.is_null(){return Ok(Self(Handle(handle),false));}
+        let error=std::io::Error::last_os_error();
+        if error.raw_os_error()!=Some(5) || matches!(access,Access::Switch) {return Err(scm_error(access.operation(),error));}
+        let handle=OpenServiceW(manager.0,wide("AtlasNetworkService").as_ptr(),rights & !SERVICE_QUERY_CONFIG);
+        if handle.is_null(){return Err(scm_error(access.operation(),std::io::Error::last_os_error()));}
+        Ok(Self(Handle(handle),true))
     }}
+    pub fn check_install_access(exists: bool) -> Result<()> {
+        if exists {
+            return Self::open(Access::Switch).map(drop).map_err(|error| {
+                // Preflight only opens handles. Identify the missing right before stopping Atlas.
+                unsafe {
+                    let manager=Handle(OpenSCManagerW(ptr::null(),ptr::null(),SC_MANAGER_CONNECT));
+                    if manager.0.is_null() { return error; }
+                    for (right,label) in [(SERVICE_QUERY_STATUS,"чтение состояния"),(SERVICE_QUERY_CONFIG,"чтение конфигурации"),
+                        (SERVICE_CHANGE_CONFIG,"изменение пути службы"),(SERVICE_STOP,"остановка службы"),(SERVICE_START,"запуск службы")] {
+                        let handle=OpenServiceW(manager.0,wide("AtlasNetworkService").as_ptr(),right);
+                        if handle.is_null() { return scm_error(label,std::io::Error::last_os_error()); }
+                        drop(Handle(handle));
+                    }
+                }
+                error
+            });
+        }
+        let manager = Handle(unsafe { OpenSCManagerW(ptr::null(),ptr::null(),SC_MANAGER_CREATE_SERVICE) });
+        if manager.0.is_null() {
+            return Err(scm_error("открытие диспетчера для создания службы",std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
     pub fn configuration(&self)->Result<Configuration>{unsafe{
-        let mut bytes=0;QueryServiceConfigW(self.0.0,ptr::null_mut(),0,&mut bytes);
+        if self.1 {return registered_configuration();}
+        let mut bytes=0;
+        if QueryServiceConfigW(self.0.0,ptr::null_mut(),0,&mut bytes)==0 {
+            let err=std::io::Error::last_os_error();
+            if err.raw_os_error()!=Some(122){return Err(scm_error("чтение конфигурации службы",err));}
+        }
         if bytes==0 || bytes>1024*1024{return Err("Invalid SCM configuration size".into());}
         let mut storage=vec![0usize;(bytes as usize).div_ceil(std::mem::size_of::<usize>())];
         let p=storage.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
-        if QueryServiceConfigW(self.0.0,p,bytes,&mut bytes)==0{return Err(error());}
+        if QueryServiceConfigW(self.0.0,p,bytes,&mut bytes)==0{return Err(scm_error("чтение конфигурации службы",std::io::Error::last_os_error()));}
         let lower=storage.as_ptr() as usize;let upper=lower+storage.len()*std::mem::size_of::<usize>();
         let string=|p:*const u16|->Result<(String,usize)>{
             if p.is_null(){return Ok((String::new(),0));}
@@ -69,7 +158,7 @@ impl Service {
     }}
     pub fn status(&self)->Result<SERVICE_STATUS_PROCESS>{unsafe{
         let mut status:SERVICE_STATUS_PROCESS=std::mem::zeroed();let mut size=0;
-        if QueryServiceStatusEx(self.0.0,SC_STATUS_PROCESS_INFO,(&mut status as *mut SERVICE_STATUS_PROCESS).cast(),std::mem::size_of_val(&status) as u32,&mut size)==0{return Err(error());}Ok(status)
+        if QueryServiceStatusEx(self.0.0,SC_STATUS_PROCESS_INFO,(&mut status as *mut SERVICE_STATUS_PROCESS).cast(),std::mem::size_of_val(&status) as u32,&mut size)==0{return Err(scm_error("чтение состояния службы",std::io::Error::last_os_error()));}Ok(status)
     }}
     pub fn stop(&self, timeout:std::time::Duration)->Result<()> {
         let deadline=std::time::Instant::now()+timeout;
@@ -82,7 +171,7 @@ impl Service {
                     let mut reply:SERVICE_STATUS=std::mem::zeroed();
                     if ControlService(self.0.0,SERVICE_CONTROL_STOP,&mut reply)==0 {
                         let code=std::io::Error::last_os_error();
-                        if code.raw_os_error()!=Some(1062){return Err(format!("Cannot stop Atlas service: {code}"));}
+                        if code.raw_os_error()!=Some(1062){return Err(scm_error("остановка службы",code));}
                     }
                 },
                 state=>return Err(format!("Cannot stop Atlas service in SCM state {state}")),
@@ -93,15 +182,15 @@ impl Service {
     }
     pub fn remove()->Result<()>{unsafe{
         let manager=Handle(OpenSCManagerW(ptr::null(),ptr::null(),SC_MANAGER_CONNECT));
-        if manager.0.is_null(){return Err(error());}
+        if manager.0.is_null(){return Err(scm_error("подключение к диспетчеру служб",std::io::Error::last_os_error()));}
         let handle=OpenServiceW(manager.0,wide("AtlasNetworkService").as_ptr(),SERVICE_QUERY_STATUS|0x00010000);
         if handle.is_null(){
             let code=std::io::Error::last_os_error();
-            return if code.raw_os_error()==Some(1060){Ok(())}else{Err(format!("Cannot open Atlas service for removal: {code}"))};
+            return if code.raw_os_error()==Some(1060){Ok(())}else{Err(scm_error("открытие службы для удаления",code))};
         }
-        let service=Self(Handle(handle));
+        let service=Self(Handle(handle),false);
         if service.status()?.dwCurrentState!=SERVICE_STOPPED{return Err("Atlas service must be stopped before removal".into());}
-        if DeleteService(service.0.0)==0{return Err(error());}Ok(())
+        if DeleteService(service.0.0)==0{return Err(scm_error("удаление службы",std::io::Error::last_os_error()));}Ok(())
     }}
     pub fn start(&self, timeout:std::time::Duration)->Result<u32> {
         let deadline=std::time::Instant::now()+timeout;
@@ -113,7 +202,7 @@ impl Service {
                 SERVICE_STOPPED if !requested=>unsafe {
                     if StartServiceW(self.0.0,0,ptr::null())==0 {
                         let code=std::io::Error::last_os_error();
-                        if code.raw_os_error()!=Some(1056){return Err(format!("Cannot start Atlas service: {code}"));}
+                        if code.raw_os_error()!=Some(1056){return Err(scm_error("запуск службы",code));}
                     }
                     requested=true;
                 },
@@ -129,13 +218,28 @@ impl Service {
         if !allowed.iter().any(|s|s==target){return Err("Service target outside transaction".into());}
         snapshot.require_switch(&self.configuration()?,allowed)?;
         if self.status()?.dwCurrentState!=SERVICE_STOPPED{return Err("Service must be stopped before ImagePath switch".into());}
-        unsafe{if ChangeServiceConfigW(self.0.0,SERVICE_NO_CHANGE,SERVICE_NO_CHANGE,SERVICE_NO_CHANGE,wide(target).as_ptr(),ptr::null(),ptr::null_mut(),ptr::null(),ptr::null(),ptr::null(),ptr::null())==0{return Err(error());}}
+        unsafe{if ChangeServiceConfigW(self.0.0,SERVICE_NO_CHANGE,SERVICE_NO_CHANGE,SERVICE_NO_CHANGE,wide(target).as_ptr(),ptr::null(),ptr::null_mut(),ptr::null(),ptr::null(),ptr::null(),ptr::null())==0{return Err(scm_error("изменение пути службы",std::io::Error::last_os_error()));}}
         let actual=self.configuration()?;
         if actual!=snapshot.with_binary(target.into()){return Err("SCM switch verification failed".into());}Ok(())
     }
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]
+    #[ignore = "reads an installed Atlas service on the local Windows host"]
+    fn installed_service_configuration_readable_without_modification() {
+        let registered=registered_configuration().unwrap();
+        for access in [Access::Inspect,Access::Resume,Access::Quiesce] {
+            let service=Service::open(access).unwrap();
+            assert_eq!(service.configuration().unwrap(), registered);
+            assert!(service.status().unwrap().dwCurrentState!=0);
+        }
+    }
+    #[test]fn resuming_service_does_not_require_switch_permissions(){
+        assert_eq!(Access::Resume.rights(), SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START);
+        assert_eq!(Access::Switch.rights(), Access::Resume.rights() | SERVICE_STOP | SERVICE_CHANGE_CONFIG);
+        assert!(scm_error(Access::Switch.operation(),std::io::Error::from_raw_os_error(5)).contains("код 5"));
+    }
     #[test]fn switch_contract_preserves_every_non_path_field(){
         let old=Configuration{binary:"old".into(),service_type:16,start_type:3,error_control:1,account:"LocalSystem".into(),display:"Atlas".into(),group:String::new(),dependencies:vec!["Tcpip".into()],tag:0};
         let allowed=vec!["old".into(),"new".into()];

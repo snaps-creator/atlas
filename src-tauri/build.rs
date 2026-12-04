@@ -2,6 +2,8 @@ fn main() {
     println!("cargo:rustc-env=ATLAS_BUILD_ID={}",
         std::env::var("ATLAS_BUILD_ID").unwrap_or_else(|_| "local-dev".into()));
     println!("cargo:rerun-if-env-changed=ATLAS_BUILD_ID");
+    println!("cargo:rerun-if-env-changed=ATLAS_LAN_PRESENCE_SERVER");
+    println!("cargo:rerun-if-env-changed=ATLAS_LAN_PRESENCE_PEERS");
     println!("cargo:rerun-if-env-changed=ATLAS_INSTALL_RECEIPT");
     let receipt=match std::env::var_os("ATLAS_INSTALL_RECEIPT") {
         Some(path)=>{

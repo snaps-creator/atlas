@@ -1,5 +1,7 @@
 //! Authoritative URL-test evidence. Core history is advisory, never UI truth.
 use crate::{latency::node_identity, model::Settings};
+#[path="flow_progress.rs"]
+mod flow_progress;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::{Arc, Mutex}};
 
@@ -12,6 +14,7 @@ pub fn now_ms() -> u64 {
 pub struct State {
     generation: u64,
     sequence: u64,
+    pub(crate) progress: flow_progress::Progress,
     nodes: HashMap<String, Value>,
     records: HashMap<(String, String), Value>,
     gates: HashMap<(String,String), Arc<Mutex<()>>>,
@@ -43,6 +46,30 @@ impl Ticket {
     }
 }
 impl State {
+    pub(crate) fn display_timeout_age(&self, name: &str) -> Option<std::time::Duration> {
+        let entry = self.records.get(&(name.to_owned(), crate::latency::DISPLAY_URL.to_owned()))?;
+        if entry["status"] != "unreachable" || entry["errorKind"] != "timeout" { return None; }
+        let age = now_ms().checked_sub(entry["measuredAt"].as_u64()?)?;
+        (age < FRESH_MS).then(|| std::time::Duration::from_millis(age))
+    }
+    /// A failed display endpoint challenges cached evidence. Controller/queue errors
+    /// do not identify a fault in the selected node. Keep the original timestamp
+    /// even when a new batch is queued over the same evidence.
+    pub(crate) fn display_error_at(&self, name: &str) -> Option<u64> {
+        let record = self.records.get(&(name.to_owned(), crate::latency::DISPLAY_URL.to_owned()))?;
+        if !matches!(record["status"].as_str(), Some("error" | "unreachable")) ||
+            !matches!(record["errorKind"].as_str(), Some("timeout" | "proxy_or_transport" | "unexpected_response")) {
+            return None;
+        }
+        let at = record["measuredAt"].as_u64()?;
+        now_ms().checked_sub(at).filter(|age| *age < FRESH_MS).map(|_| at)
+    }
+    pub(crate) fn transfer_target(&self, name: &str) -> Option<(u64,String,bool)> {
+        let node = self.nodes.get(name)?;
+        validate_route(node).ok()?;
+        let passive = node["type"] != "xray" && !node["dialer-proxy"].is_string();
+        Some((self.generation, target_name(node), passive))
+    }
     pub fn suspend(&mut self) -> HashMap<String,Value> {
         let nodes=std::mem::take(&mut self.nodes); self.invalidate(); nodes
     }
@@ -52,10 +79,11 @@ impl State {
     pub fn configure(&mut self, settings: &Settings) {
         self.invalidate();
         self.nodes = crate::transport_guard::runtime_settings(settings).servers().into_iter().filter_map(|n|
-            n["name"].as_str().map(|name| (name.to_owned(), n.clone()))).collect();
+            n["name"].as_str().map(str::to_owned).map(|name| (name, n))).collect();
     }
     pub fn invalidate(&mut self) {
         self.generation += 1;
+        self.progress.select(None);
         self.records.clear();
         self.connections.clear();
         self.nodes.clear();
@@ -165,8 +193,13 @@ pub fn target_name(node: &Value) -> String {
 }
 pub fn validate_route(node: &Value) -> Result<(),String> {
     let reject = || Err("ROUTE: прохождение через конкретный прокси не подтверждено".into());
-    if matches!(node["type"].as_str(), None|Some("direct"|"reject"|"dns"|"compatible"|"select"|"url-test"|"fallback"|"load-balance")) { return reject(); }
-    if node["type"] != "xray" { return Ok(()); }
+    if node["type"] != "xray" {
+        return match node["type"].as_str() {
+            Some("ss"|"ssr"|"socks5"|"http"|"vmess"|"vless"|"snell"|"trojan"|"hysteria"|"hysteria2"|
+                "wireguard"|"tuic"|"shadowquic"|"gost-relay"|"ssh"|"mieru"|"anytls"|"sudoku"|"masque"|
+                "trusttunnel"|"openvpn"|"tailscale"|"zerotier"|"easytier") => Ok(()), _ => reject(),
+        };
+    }
     let profile=&node["xray"];
     let Some(outbounds)=profile["outbounds"].as_array() else {return reject();};
     let Some(first)=outbounds.first() else {return reject();};

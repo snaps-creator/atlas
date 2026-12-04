@@ -25,6 +25,18 @@ try {
             $results+=@{case="missing $name";result='PASS (rejected)'}
         } finally {Move-Item -LiteralPath $saved -Destination $path}
     }
+    $locale=Join-Path $fixture 'locales/en-US.pak'
+    $originalLocale=[IO.File]::ReadAllBytes($locale)
+    try {
+        [IO.File]::AppendAllText($locale,'test')
+        $rejected=$false
+        try { & $contract -Payload $fixture -Installer $Installer } catch {
+            if ($_.Exception.Message -notlike '*CEF runtime failed pinned distribution verification*') {throw}
+            $rejected=$true
+        }
+        if (!$rejected) {throw 'Altered browser resource passed CEF distribution verification'}
+        $results+=@{case='CEF locale differs from the locked distribution';result='PASS (rejected)'}
+    } finally { [IO.File]::WriteAllBytes($locale,$originalLocale) }
     $name='AtlasMaintenance.exe';$path=Join-Path $fixture $name;$saved="$path.negative-save"
     Move-Item -LiteralPath $path -Destination $saved
     try {

@@ -284,12 +284,24 @@ pub(crate) fn collect_secrets(value: &Value, result: &mut Vec<String>) {
     }
 }
 
+/// A structured credential field can originate in fresh diagnostic evidence and
+/// therefore may not be present in the configuration's known-secret list.
+fn confidential_field(field: &str) -> bool {
+    let normalized: String = field.bytes().filter(u8::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase() as char).collect();
+    matches!(normalized.as_str(), "extraparams" | "authorization" | "proxyauthorization" |
+        "password" | "passwd" | "pass" | "secret" | "clientsecret" | "apikey" | "xapikey" |
+        "token" | "idtoken" | "apitoken" | "accesstoken" | "refreshtoken" | "sessiontoken" |
+        "authtoken" | "xauthtoken" | "privatekey" | "presharedkey" |
+        "cookie" | "setcookie")
+}
+
 /// Redact leaf strings before serializing so embedded evidence stays valid JSON.
 pub(crate) fn redact_value(value: &Value, secrets: &[String]) -> Value {
     match value {
         Value::String(text) => Value::String(redact(text,secrets)),
         Value::Array(items) => Value::Array(items.iter().map(|v|redact_value(v,secrets)).collect()),
-        Value::Object(fields) => Value::Object(fields.iter().map(|(k,v)|(k.clone(),if k.eq_ignore_ascii_case("extraParams") {json!("[REDACTED]")} else {redact_value(v,secrets)})).collect()),
+        Value::Object(fields) => Value::Object(fields.iter().map(|(k,v)|(k.clone(),if confidential_field(k) {json!("[REDACTED]")} else {redact_value(v,secrets)})).collect()),
         other => other.clone(),
     }
 }
@@ -303,7 +315,8 @@ pub(crate) fn redact(text: &str, secrets: &[String]) -> String {
             output = output.replace(&secret, "[REDACTED]");
         }
     }
-    for (pattern, replacement) in [
+    static PATTERNS: std::sync::OnceLock<[(regex::Regex, &'static str); 3]> = std::sync::OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| [
         (r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s<>\"']+"#, "[URL REDACTED]"),
         (
             r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
@@ -313,11 +326,11 @@ pub(crate) fn redact(text: &str, secrets: &[String]) -> String {
             r#"(?i)(?:authorization|password|token|secret|api[_-]?key)\s*[\"']?\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|(?:Bearer\s+)?[^\s,;]+)"#,
             "[CREDENTIAL REDACTED]",
         ),
-    ] {
-        output = regex::Regex::new(pattern)
-            .unwrap()
-            .replace_all(&output, replacement)
-            .into_owned();
+    ].map(|(pattern, replacement)| (regex::Regex::new(pattern).expect("static redaction pattern"), replacement)));
+    for (pattern, replacement) in patterns {
+        if let std::borrow::Cow::Owned(redacted) = pattern.replace_all(&output, *replacement) {
+            output = redacted;
+        }
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         output = output.replace(&profile, "%USERPROFILE%");
@@ -727,6 +740,21 @@ fn json_coverage(domain: &str, source: &str, data: Option<&Value>) -> Value {
 #[cfg(test)]
 mod diagnostic_integrity_tests {
     use super::*;
+    #[test]
+    fn structured_credentials_are_masked_without_a_settings_snapshot() {
+        let evidence = json!({"headers":{"Authorization":"fixture-header","Set-Cookie":["fixture-cookie"]},
+            "peers":[{"access_token":"fixture-field","private-key":{"value":"fixture-material"}}],
+            "session":{"id_token":"fixture-id","api_token":"fixture-api","sessionToken":"fixture-session"},
+            "extraHeaders":{"X-API-Key":"fixture-key","X-Auth-Token":"fixture-auth"},
+            "publicKeyAvailable":true,"hasSessionToken":true,"status":"Connected"});
+        let safe = redact_value(&evidence, &[]);
+        assert!(!safe.to_string().contains("fixture-"));
+        assert_eq!(safe["headers"]["Authorization"], "[REDACTED]");
+        assert_eq!(safe["peers"][0]["private-key"], "[REDACTED]");
+        assert_eq!(safe["publicKeyAvailable"], true);
+        assert_eq!(safe["hasSessionToken"], true);
+        assert_eq!(safe["status"], "Connected");
+    }
     #[test]
     fn redacted_nested_evidence_remains_machine_readable() {
         let input=serde_json::json!({"error":"Get \"https://example.test/private\": TLS handshake failed", "checks":[{"error":"token=hidden timeout"}]});

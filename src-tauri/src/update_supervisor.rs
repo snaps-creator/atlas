@@ -55,7 +55,9 @@ pub fn activate(tx:&mut Transaction, host:&mut impl Platform)->Result<()> {
 pub fn recover(tx:&mut Transaction,host:&mut impl Platform)->Result<()> {
     if tx.journal.stage==Stage::Committed {
         tx.journal.candidate.verify(&tx.version_path(&tx.journal.candidate))?;
-        return host.resume_service(&tx.journal.candidate);
+        host.resume_service(&tx.journal.candidate)?;
+        host.committed();
+        return Ok(());
     }
     tx.journal.previous.verify(&tx.version_path(&tx.journal.previous))?;
     if matches!(tx.journal.stage,Stage::Created|Stage::Downloading|Stage::Downloaded|Stage::Verified|Stage::Prepared|Stage::Failed) {return Ok(());}
@@ -94,8 +96,8 @@ pub fn recover(tx:&mut Transaction,host:&mut impl Platform)->Result<()> {
     impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.root);}}
     // Controllable platform failure boundary. Filesystem/journal are real; this
     // does not claim that SCM, CEF or Windows networking have been exercised.
-    struct Host {service:String,running:bool,starts:usize,restores:usize,fail:Option<Point>,health_bad:bool,network_bad:bool}
-    impl Host {fn new()->Self{Self{service:"old".into(),running:true,starts:0,restores:0,fail:None,health_bad:false,network_bad:false}}}
+    struct Host {service:String,running:bool,starts:usize,restores:usize,commits:usize,fail:Option<Point>,health_bad:bool,network_bad:bool}
+    impl Host {fn new()->Self{Self{service:"old".into(),running:true,starts:0,restores:0,commits:0,fail:None,health_bad:false,network_bad:false}}}
     impl Platform for Host {
         fn checkpoint(&mut self,p:Point)->Result<()> {if self.fail==Some(p){self.fail=None;Err(format!("Injected {p:?}"))}else{Ok(())}}
         fn snapshot_data(&mut self,_:&Transaction)->Result<()>{Ok(())}
@@ -111,7 +113,7 @@ pub fn recover(tx:&mut Transaction,host:&mut impl Platform)->Result<()> {
         fn health(&mut self,_:&Transaction)->Result<()>{if self.health_bad{Err("candidate health failed".into())}else{Ok(())}}
         fn restore_data(&mut self,_:&Transaction)->Result<()>{self.restores+=1;Ok(())}
         fn launch_previous(&mut self,v:&Version)->Result<()>{self.inspect_service(v)}
-        fn committed(&mut self){}
+        fn committed(&mut self){self.commits+=1;}
     }
     #[test] fn successful_commit_retains_verified_previous(){let mut f=Fixture::new();let mut h=Host::new();activate(&mut f.tx,&mut h).unwrap();assert_eq!(f.tx.journal.stage,Stage::Committed);f.tx.journal.previous.verify(&f.tx.version_path(&f.tx.journal.previous)).unwrap();}
     #[test] fn failed_first_install_restores_explicit_absence_without_fake_payload(){
@@ -136,10 +138,11 @@ pub fn recover(tx:&mut Transaction,host:&mut impl Platform)->Result<()> {
             if committed {activate(&mut f.tx,&mut h).unwrap();}
             else {for s in [Stage::Quiescing,Stage::Quiesced,Stage::SwitchIntent,Stage::Activated,Stage::HealthPending]{f.tx.advance(s).unwrap();}recover(&mut f.tx,&mut h).unwrap();}
             let stage=f.tx.journal.stage;let sequence=f.tx.journal.sequence;
-            let restores=h.restores;let starts=h.starts;h.running=false;
+            let restores=h.restores;let starts=h.starts;let commits=h.commits;h.running=false;
             let mut reopened=Transaction::open(&f.root).unwrap();
             recover(&mut reopened,&mut h).unwrap();
             assert!(h.running);assert_eq!(h.starts,starts+1);assert_eq!(h.restores,restores);
+            assert_eq!(h.commits,commits+usize::from(committed));
             assert_eq!(reopened.journal.stage,stage);assert_eq!(reopened.journal.sequence,sequence);
             recover(&mut reopened,&mut h).unwrap();
             assert_eq!(h.starts,starts+1);assert_eq!(h.restores,restores);

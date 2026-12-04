@@ -1,6 +1,11 @@
 name: Build signed PR installer
 on:
-  workflow_call: null
+  workflow_call:
+    secrets:
+      updater_key:
+        required: false
+      updater_password:
+        required: false
 permissions:
   contents: read
 jobs:
@@ -12,7 +17,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/t
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -22,35 +27,45 @@ jobs:
       - name: Verify repeatable MSVC initialization
         shell: pwsh
         run: ./scripts/test-msvc-initialization.ps1
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22.23.3
           cache: npm
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+        with:
+          toolchain: 1.98.1
       - run: npm install --global npm@11.16.0
       - run: npm ci
       - run: npm test
-      - run: node --test scripts/verify-installer.check.cjs scripts/latency-ui-fixture.check.cjs
-      - name: Build signed installer
+      - run: node --test scripts/verify-installer.check.cjs scripts/latency-ui-fixture.check.cjs scripts/ci-candidate-trust.check.cjs
+      - name: Build signed installer on main
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.updater_key }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.updater_password }}
         shell: pwsh
         run: |
           if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Updater signing key is not configured.' }
+          ./scripts/build-release-installer.ps1 -Clean -Signed -TargetDirectory t/release-clean -OutputDirectory artifacts/release
+      - name: Build candidate signed with a disposable test key
+        if: github.ref != 'refs/heads/main' || (github.event_name != 'push' && github.event_name != 'workflow_dispatch')
+        shell: pwsh
+        run: |
+          . ./scripts/ci-candidate-trust.ps1
+          New-CiCandidateTrust
           ./scripts/build-release-installer.ps1 -Clean -Signed -TargetDirectory t/release-clean -OutputDirectory artifacts/release
       - name: Verify packaged interface and process cleanup
         shell: pwsh
         run: |
           $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           ./scripts/test-packaged-installer.ps1 -Installer "artifacts/release/Atlas-Setup-${version}.exe"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: failure()
         with:
           name: packaged-ui-evidence
           path: ${{ runner.temp }}/atlas-ui-acceptance-*/**
           retention-days: 7
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Atlas-Windows-x64-${{ github.run_id }}
           path: |-
@@ -58,7 +73,7 @@ jobs:
             artifacts/release/Atlas-Setup-*.exe.sig
             artifacts/release/SHA256SUMS.txt
             artifacts/release/update-manifest.json*
-
+            artifacts/release/ci-verification.pub
             artifacts/release/build.json
             artifacts/release/verification/verification.json
           if-no-files-found: error

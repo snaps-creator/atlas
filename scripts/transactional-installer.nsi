@@ -47,7 +47,7 @@ Section "Atlas"
   InitPluginsDir
   SetOutPath "$PLUGINSDIR\payload"
   File /r "@PAYLOAD@\*"
-  nsExec::ExecToStack '"$PLUGINSDIR\payload\AtlasUpdater.exe" --install-local "$INSTDIR" "$PLUGINSDIR\payload" "$EXEPATH"'
+  nsExec::ExecToStack '"$PLUGINSDIR\payload\AtlasUpdater.exe" --nsis-utf16 --install-local "$INSTDIR" "$PLUGINSDIR\payload" "$EXEPATH"'
   Pop $0
   Pop $1
   FileOpen $2 "$TEMP\atlas-transactional-install.log" a
@@ -72,14 +72,14 @@ Section "Atlas"
   CreateDirectory "$SMPROGRAMS\Atlas"
   CreateShortCut "$SMPROGRAMS\Atlas\Atlas.lnk" "$INSTDIR\Atlas.exe"
   CreateShortCut "$DESKTOP\Atlas.lnk" "$INSTDIR\Atlas.exe"
-  nsExec::ExecToStack '"$INSTDIR\AtlasUpdater.exe" --stamp-shortcut "$SMPROGRAMS\Atlas\Atlas.lnk"'
+  nsExec::ExecToStack '"$INSTDIR\AtlasUpdater.exe" --nsis-utf16 --stamp-shortcut "$SMPROGRAMS\Atlas\Atlas.lnk"'
   Pop $0
   Pop $1
   ${If} $0 != 0
     SetErrorLevel 7
     Abort "Atlas Start Menu identity: $1"
   ${EndIf}
-  nsExec::ExecToStack '"$INSTDIR\AtlasUpdater.exe" --stamp-shortcut "$DESKTOP\Atlas.lnk"'
+  nsExec::ExecToStack '"$INSTDIR\AtlasUpdater.exe" --nsis-utf16 --stamp-shortcut "$DESKTOP\Atlas.lnk"'
   Pop $0
   Pop $1
   ${If} $0 != 0
@@ -90,7 +90,7 @@ SectionEnd
 Section "Uninstall"
   InitPluginsDir
   CopyFiles /SILENT "$INSTDIR\AtlasUpdater.exe" "$PLUGINSDIR\AtlasUpdater.exe"
-  nsExec::ExecToStack '"$PLUGINSDIR\AtlasUpdater.exe" --uninstall-local "$INSTDIR"'
+  nsExec::ExecToStack '"$PLUGINSDIR\AtlasUpdater.exe" --nsis-utf16 --uninstall-local "$INSTDIR"'
   Pop $0
   Pop $1
   FileOpen $2 "$TEMP\atlas-transactional-uninstall.log" a

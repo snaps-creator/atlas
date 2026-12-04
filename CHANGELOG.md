@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.3.2
+
+- Import YAML rules on one LAN computer or apply one file to all devices, with individual results and merge or replacement options.
+- Manage subscriptions in a dedicated dialog and add or remove rules from the selected computer’s settings. Remote writes require permission on that computer.
+
 ## 3.3.1
 
 - Bind installation, update health checks and settings snapshots to the interactive desktop user when UAC uses another administrator's credentials.

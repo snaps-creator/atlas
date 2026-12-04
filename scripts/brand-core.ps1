@@ -1,4 +1,4 @@
-param([string]$Executable = (Join-Path (Split-Path $PSScriptRoot -Parent) 'src-tauri\resources\Atlas.Core.exe'), [ValidateSet('Mihomo','Xray')][string]$Engine = 'Mihomo')
+param([string]$Executable = (Join-Path (Split-Path $PSScriptRoot -Parent) 'src-tauri\resources\Atlas.Core.exe'), [ValidateSet('Mihomo','Xray')][string]$Engine = 'Mihomo', [Version]$ComponentVersion)
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) { throw "Core not found: $Executable" }
 if ((Get-AuthenticodeSignature -LiteralPath $Executable).Status -ne 'NotSigned') {
@@ -42,7 +42,7 @@ function New-VersionString([string]$Key, [string]$Value) {
 }
 
 $component = if ($Engine -eq 'Xray') { 'Atlas.Xray' } else { 'Atlas.Core' }
-$engineVersion = if ($Engine -eq 'Xray') { [Version]'26.3.27.0' } else { [Version]'1.19.29.0' }
+$engineVersion = if ($ComponentVersion) { $ComponentVersion } elseif ($Engine -eq 'Xray') { [Version]'26.3.27.2' } else { [Version]'1.19.29.0' }
 $strings = @(
     (New-VersionString 'FileDescription' "$component — $Engine network engine"),
     (New-VersionString 'ProductName' "Atlas Core ($Engine)"),

@@ -1,39 +1,60 @@
 {
-  "version": "3.3.1",
-  "exeSha256": "729d7000e75d621930f88efb772ad9bf9208c7d023986d779266972700f42747",
-  "helperSha256": "2a91d587193c629d266c82934591ce9501917d2201d5b344cc75f1322a0366a1",
+  "version": "4.0.1",
+  "exeSha256": "e510d4a3652e69a16423a612a79de1578c47049bdab86ee3abd01214bb8646ec",
+  "helperSha256": "a1e7aa3d2e8987d74132b152034d010134db9d9d716e6b201da081612226e0d0",
   "sources": [
     {
       "path": "scripts/build-root-installer.ps1",
-      "sha256": "40a4bc0c9ac2280fdf8871166d6cc5619c6c5ae5d265010520b68efc3e583a56"
+      "sha256": "71e87096787682209503278b7f4bb874634282b30e2465be6bac523829aa8b2d"
+    },
+    {
+      "path": "scripts/initialize-msvc.ps1",
+      "sha256": "091aaf7757c7f37bf281c30a528fd6532acee1f6e9e2aaf50a26636ed2f1facb"
+    },
+    {
+      "path": "scripts/root-installer-inputs.cjs",
+      "sha256": "8b9ced041ae952f694444df48c01b8ce120f67b01bdccf0b46a5f9d582876fa7"
+    },
+    {
+      "path": "scripts/root-installer/Cargo.lock",
+      "sha256": "784d2c8012c45bd688c6d5f9e034d7b991219e30091df1e1ed2fa7bde00a3d95"
+    },
+    {
+      "path": "scripts/root-installer/Cargo.toml",
+      "sha256": "57a01956bfd11baf3a6d2bb1d4b216d470b8879054033cd88c1c3882f49461e6"
+    },
+    {
+      "path": "scripts/root-installer/Program.cs",
+      "sha256": "96047dc36cd8d347b18da7ff6cd3e75bff5ec423918dbaf38a0754418d1b5e21"
     },
     {
       "path": "scripts/root-installer/build.rs",
       "sha256": "41a067f139a31f0ec30d3f3dabcc025b9d9ff70619ed3bf10995de125ae21493"
     },
     {
-      "path": "scripts/root-installer/Cargo.lock",
-      "sha256": "dbd9e46a140d4b3ca10c173fef173645521acb2856f9e462a8352110034766f0"
-    },
-    {
-      "path": "scripts/root-installer/Cargo.toml",
-      "sha256": "45e1fb9f82c6f7e7748b379cb96f44de5d7540511becd407ddf5bf0c7d9da532"
-    },
-    {
-      "path": "scripts/root-installer/Program.cs",
-      "sha256": "5874583eb1bc02c657cdbc68580bfb820e8e2928e358e2f0799e5a3cc088bf0a"
+      "path": "src-tauri/icons/icon.ico",
+      "sha256": "141ecf9aa68b73caac3bbf9bead4e7248a7a04d5c9b52a86a3800e2ec1adae2d"
     },
     {
       "path": "src-tauri/src/lan_policy.rs",
       "sha256": "a0cf66eb02638947e3f734b1a63e577e254813163f1692ca290de664c35f1338"
     },
     {
+      "path": "src-tauri/src/lan_trust.ps1",
+      "sha256": "07a98f2090f66b9a372bf61ff462761410b43381a31065f66fa791412ae4d402",
+      "embeddedSha256": "07a98f2090f66b9a372bf61ff462761410b43381a31065f66fa791412ae4d402"
+    },
+    {
+      "path": "src-tauri/src/lan_trust.rs",
+      "sha256": "1c8bf2bb225c0ac093c16451ba3c7f23719a982aa209d8a30612579f8a39dc8e"
+    },
+    {
       "path": "src-tauri/src/maintenance.rs",
-      "sha256": "77c6d044889134d96f1f1379882a3d47b7b9c0f1ae6f0711157824c4dbe57b2a"
+      "sha256": "8682d1ac4954c42ed2bc741bcf2692db18061b07005158363aa43b09d018a6ea"
     },
     {
       "path": "src-tauri/src/network_guard.rs",
-      "sha256": "2334da5541143858eaf578205e6c91c95037eac01cf8eb873900f397dba42b1d"
+      "sha256": "fea8c72955f2854812494191262567fdfe81a6932f885acb7aec850c77b66689"
     },
     {
       "path": "src-tauri/src/shell_identity.rs",
@@ -49,7 +70,7 @@
     },
     {
       "path": "src-tauri/src/update_bootstrap.rs",
-      "sha256": "3a9d48944adf672abb2626fccb046b7fb4c616742b88a18d5c592d71b37b25a5"
+      "sha256": "45a71c5422eeec32341b66b1654d7754291951694a21e6e98d85f73ec2ea786a"
     },
     {
       "path": "src-tauri/src/update_bundle.rs",
@@ -65,7 +86,7 @@
     },
     {
       "path": "src-tauri/src/update_download.rs",
-      "sha256": "71e479d5c9cbba9f292da77f6cd7835916a41325db4abb366456168eae5a6278"
+      "sha256": "623f6ddd9521700d15d141a1aecf53153fe6b25e9848b26a23edcf87fd4d0b0d"
     },
     {
       "path": "src-tauri/src/update_health.rs",
@@ -73,7 +94,7 @@
     },
     {
       "path": "src-tauri/src/update_install.rs",
-      "sha256": "b5ff2288e270b9773a2e87b5a2c027b91ca25101edf57510a454610273c5e549"
+      "sha256": "99b7eb4621795dfc635c955f14d1b632df5635e53299e683037e0b49d17efe6b"
     },
     {
       "path": "src-tauri/src/update_integrity.rs",
@@ -97,11 +118,11 @@
     },
     {
       "path": "src-tauri/src/update_service.rs",
-      "sha256": "3016338aa41c539e85c028b0c76de5fb7b0f30236440b2fed023abff87472428"
+      "sha256": "2fe7533a85d0e984ba72fabb4571a5ae17d7096584286dc49bfaaeb654d7999f"
     },
     {
       "path": "src-tauri/src/update_supervisor.rs",
-      "sha256": "ab7be86b14c74052be75c4c369a6744bb94134b79a793dd093ddb647e80ac7cd"
+      "sha256": "6dec229ad8731220468e7742eb74f6b2e2b67d86dece6be547d153a129fb69cf"
     },
     {
       "path": "src-tauri/src/update_transaction.rs",
@@ -113,11 +134,11 @@
     },
     {
       "path": "src-tauri/src/update_windows.rs",
-      "sha256": "a2961fa8d67a65105988d4cea5cac7f343caada571d1b6261648b8ea7a1a6efb"
+      "sha256": "9d2d2d302a2ca635face6dc0d7266a354ec3eca494f71336aef9d6f2c15a8b11"
     },
     {
       "path": "src-tauri/src/updater_main.rs",
-      "sha256": "ab5bd63e947ec44cc0217612ce88a99264ab0260d393d35efcd6a3d59430f982"
+      "sha256": "83098daa18da3b125ab33caff0b737253ce9fea9a9df91e2d1c6a6996c0bb354"
     },
     {
       "path": "src-tauri/src/windows.rs",
@@ -125,7 +146,13 @@
     },
     {
       "path": "src-tauri/tauri.conf.json",
-      "sha256": "746b760a526ef3b0d9b50e3c3ff345caaede1d896205eb527c3f757979eea865"
+      "sha256": "016cdaea1a35e9b039bad2a92db8df525e6b86842ee05fe1498745a79ab32d69",
+      "embeddedSha256": "016cdaea1a35e9b039bad2a92db8df525e6b86842ee05fe1498745a79ab32d69"
+    },
+    {
+      "path": "src-tauri/testdata/update-crypto.json",
+      "sha256": "9835ac41c78c75e89e9f6c82414d8ad42b12faec4e42ee4ff263093659d640d5",
+      "embeddedSha256": "de966fa6d7328296dfe0d72ac1f8ee38d16ca6e0f7a5edfda173fbd8b3ceb75c"
     }
   ]
 }

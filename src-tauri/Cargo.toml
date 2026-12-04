@@ -1,6 +1,6 @@
 [package]
 name = "atlas-vpn"
-version = "3.3.1"
+version = "4.0.1"
 edition = "2021"
 default-run = "atlas-vpn"
 
@@ -20,6 +20,10 @@ crate-type = ["lib", "cdylib", "staticlib"]
 tauri-build = { version = "=3.0.0-alpha.1", features = [] }
 
 [patch.crates-io]
+tauri-runtime-cef = { path = "../vendor/tauri-runtime-cef" }
+download-cef = { path = "../vendor/download-cef-3.0.1" }
+cef = { path = "../vendor/cef-158.0.0+158.0.6" }
+cef-dll-sys = { path = "../vendor/cef-dll-sys-158.0.0+158.0.6" }
 tray-icon = { path = "../vendor/tray-icon" }
 
 [dependencies]
@@ -27,11 +31,15 @@ tauri = { version = "=3.0.0-alpha.2", default-features = false, features = ["tra
 tauri-runtime-cef = "=3.0.0-alpha.2"
 tauri-plugin-autostart = "=3.0.0-alpha.1"
 tauri-plugin-single-instance = "=3.0.0-alpha.1"
-tauri-plugin-updater = "=3.0.0-alpha.1"
+# Atlas uses the plugin for update checks. Its signed Windows installer is an EXE.
+tauri-plugin-updater = { version = "=3.0.0-alpha.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
+hyper = { version = "1", features = ["client", "http1"] }
+http-body-util = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
@@ -39,7 +47,7 @@ flate2 = "1.1.10"
 url = "2"
 ipnet = "2"
 keyring = { version = "3", features = ["windows-native"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 sha2 = "0.10"
 tokio = { version = "=1.53.1", features = ["rt", "time", "net", "io-util", "macros"] }
 h2 = "0.4"
@@ -53,6 +61,7 @@ png = "0.18.1"
 regex = "1.13.1"
 
 [target.'cfg(windows)'.dependencies]
-windows_api = { package = "windows", version = "=0.62.2", features = ["Win32_UI_Shell_PropertiesSystem", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem"] }
+windows_api = { package = "windows", version = "=0.62.2", features = ["Security_Credentials_UI", "Win32_System_WinRT", "Win32_NetworkManagement_WindowsFirewall", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem"] }
+windows-future = "=0.3.2"
 winreg = "0.55"
-windows-sys = { version = "0.59", features = ["Win32_Networking_WinInet", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_System_Services", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Rpc", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WiFi", "Win32_Networking_WinSock", "Win32_System_Diagnostics_ToolHelp", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.59", features = ["Win32_Networking_WinInet", "Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_System_Services", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Rpc", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WiFi", "Win32_Networking_WinSock", "Win32_System_Diagnostics_ToolHelp", "Win32_Graphics_Gdi"] }

@@ -94,7 +94,10 @@ fn supplied_vless_subscription_reaches_https_after_refresh_and_restart() {
     }
     core.select("AUTO").unwrap();core.select(&loaded.selected).unwrap();check();
     let mut refreshed=loaded.clone();
-    refreshed.subscriptions[0].servers=crate::subscriptions::reconcile_nodes("live-test",fetch().expect("Refresh download").nodes,&loaded.servers());
+    // Match install_subscription: another subscription may contain the same
+    // connection with its own stable name and must keep that name on refresh.
+    let source = &loaded.subscriptions[0];
+    refreshed.subscriptions[0].servers=crate::subscriptions::reconcile_nodes(&source.id,fetch().expect("Refresh download").nodes,&source.servers);
     crate::model::repository::reconcile_references(&loaded,&mut refreshed);
     assert!(refreshed.servers()==loaded.servers());core.apply(&refreshed).unwrap();check();
     core.stop().unwrap();assert!(core.owned_processes_released());

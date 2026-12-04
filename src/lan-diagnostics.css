@@ -8,9 +8,53 @@
   gap: 12px;
 }
 .lan-management { margin-block: 28px; min-width: 0; }
+.lan-rule-tools { margin-bottom: 16px; }
+.lan-broadcast { margin-block: 24px; container-type: inline-size; }
+.lan-broadcast-controls {
+  display: grid;
+  grid-template-areas: ". caption ." "apply mode include";
+  grid-template-columns: repeat(3, max-content);
+  align-items: center;
+  gap: 6px 12px;
+}
+.lan-broadcast-controls > button { grid-area: apply; }
+.lan-broadcast-controls > label[for] { grid-area: caption; margin: 0; }
+.lan-broadcast-controls > select { grid-area: mode; }
+.lan-broadcast-controls > .lan-toggle { grid-area: include; margin: 0; }
+@container (max-width: 650px) {
+  .lan-broadcast-controls {
+    grid-template-areas: "apply" "caption" "mode" "include";
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: start;
+  }
+  .lan-broadcast-controls > label[for] { margin-top: 6px; }
+}
+.lan-broadcast-results { list-style: none; margin: 16px 0 0; padding: 0; }
+.lan-broadcast-results li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px; padding-block: 6px; border-bottom: 1px solid var(--border, #364053); overflow-wrap: anywhere; }
+.lan-broadcast-results .lan-error { color: #ff9090; }
+.lan-subscriptions-dialog {
+  width: min(780px, calc(100vw - 64px));
+  max-height: min(82vh, 840px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  box-sizing: border-box;
+  margin: auto;
+  padding: 24px;
+  border: 1px solid var(--border, #364053);
+  border-radius: 18px;
+  color: inherit;
+  background: var(--surface, #141923);
+}
+.lan-subscriptions-dialog::backdrop { background: rgb(5 8 16 / 75%); }
+.lan-subscriptions-dialog .lan-heading { align-items: center; justify-content: space-between; }
+.lan-subscriptions-dialog h3, .lan-subscriptions-dialog p { margin-block: 8px; }
+.lan-subscriptions-dialog form, .lan-subscriptions-dialog form fieldset { width: 100%; }
+.lan-subscriptions-dialog legend { font-weight: 650; margin-bottom: 8px; }
+.lan-subscriptions-dialog .lan-subscription { border-top: 1px solid var(--border, #364053); padding-block: 14px; overflow-wrap: anywhere; }
+.lan-subscriptions-dialog .lan-subscription details { border: 0; padding-bottom: 0; }
 .lan-management fieldset { border: 0; padding: 0; margin-block: 16px; min-width: 0; }
 .lan-management h4 { margin-block: 28px 16px; }
-.lan-management details { padding-block: 12px; border-bottom: 1px solid var(--border, #333844); }
+.lan-management details { margin-block: var(--gap-sm); }
 .lan-management summary { cursor: pointer; overflow-wrap: anywhere; }
 .lan-management input, .lan-management select { max-width: 100%; }
 .lan-management .lan-rule { margin-block: 12px; }
@@ -28,16 +72,23 @@
 .lan-diagnostics > .footnote {
   margin: 18px 0;
 }
-.lan-controls {
-  align-items: center;
-  gap: 14px 18px;
-  margin: 22px 0;
+.lan-controls { margin-block: var(--gap-section); }
+.lan-controls, .lan-peer-name, .lan-trusted-networks form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--gap-control);
 }
-.lan-controls > label:first-child {
-  gap: 8px;
+.lan-diagnostics :is(.lan-controls,.lan-actions,form,.lan-peer-name) > label { margin-block: 0; }
+.lan-diagnostics :is(.lan-controls,.lan-peer-name,form,.lan-actions) > :is(button,.lan-toggle),
+.lan-diagnostics :is(input:not([type=checkbox]),select) {
+  box-sizing: border-box;
+  min-height: var(--field-height);
 }
-.lan-controls > button {
-  align-self: end;
+.lan-diagnostics input:not([type=checkbox]) { height: var(--field-height); padding-block: 0; }
+.lan-diagnostics :is(.lan-controls,form,.lan-peer-name,.lan-actions) button {
+  max-width: 100%;
+  white-space: normal;
 }
 .lan-diagnostics .lan-unlock-form {
   display: block;
@@ -111,7 +162,31 @@
   margin-bottom: 8px;
 }
 .lan-report {
-  margin-top: 16px;
+  display: grid;
+  gap: var(--gap-control);
+  margin-block-start: var(--gap-group);
+}
+.lan-report > :is(h3,p,details) { margin: 0; }
+.lan-report > button { justify-self: start; }
+.lan-saved-peer {
+  grid-template-columns: minmax(0,1fr);
+  align-content: start;
+  gap: var(--gap-group);
+}
+.lan-peer-name > label { flex: 1 1 12rem; max-width: 28rem; }
+.lan-saved-peer > p { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.lan-saved-peer .lan-actions {
+  gap: var(--gap-sm);
+  padding-block-start: var(--gap-control);
+  border-top: 1px solid var(--line);
+}
+.lan-remove-peer { color: var(--muted); margin-inline-start: auto; }
+.lan-diagnostics :is(p[role=status],p[role=alert],.lan-peers):empty { display: none; }
+.lan-trusted-networks { margin-block: var(--gap-section) var(--gap-control); }
+.lan-trusted-networks .footnote { margin-block: var(--gap-sm) 0; }
+.lan-diagnostics .lan-toggle { min-width: 0; }
+.lan-diagnostics :is(.lan-controls,form) > label:not(.lan-toggle) {
+  max-width: 100%;
 }
 .lan-report pre {
   max-height: 420px;
@@ -248,3 +323,6 @@
     animation-iteration-count: 1;
   }
 }
+.lan-trusted-networks form { align-items: end; }
+.lan-trusted-networks label { flex: 1 1 22rem; max-width: 34rem; min-width: 0; }
+.lan-trusted-networks input { box-sizing: border-box; width: 100%; }

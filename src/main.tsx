@@ -45,19 +45,20 @@ import { RuleChecks } from "./RuleChecks";
 import { DashboardTools } from "./DashboardTools";
 import { trafficRate, type TrafficSample } from "./traffic";
 import { ServerCard } from "./ServerCard";
-import { ActiveServer } from "./ActiveServer";
+import { ActiveServer, ConnectionIndicator, connectionStatus } from "./ActiveServer";
 import { LanDiagnostics } from "./LanDiagnostics";
 import { usePoolRecovery } from "./usePoolRecovery";
 import { ConnectionRules, connectionRoute } from "./ConnectionRules";
 import "flag-icons/css/flag-icons.min.css";
-import { freshLatency, latencyRank, type Latency } from "./latency";
+import { latencyRank, type Latency } from "./latency";
 import { matchingLatencies, startLatencyPolling, type LatencySnapshot } from "./latencyPolling";
 import { ServerRefreshButton } from "./ServerRefreshButton";
 import { watchVisibleServers } from "./visibleServerPriority";
 import "./frosted.css";
+import "./layout.css";
 type AvailableUpdate = NonNullable<Awaited<ReturnType<typeof check>>>;
 type UpdateStatus = "idle" | "downloading" | "installing" | "error";
-import { type ProtectionStatus, unavailableProtection, protectionLabel, connectionProtection, afterConnectionReady } from "./protection";
+import { type ProtectionStatus, unavailableProtection, protectionLabel, connectionProtection, startProtectionChecks, PROTECTION_INTERVAL_MS } from "./protection";
 
 const nav = [
   ["Dashboard", LayoutDashboard],
@@ -85,15 +86,13 @@ const pageNames: Record<string, string> = {
 };
 function App() {
   const [versionLabel, setVersionLabel] = useState("");
-  const [appVersion, setAppVersion] = useState("");
   useEffect(() => {
     if (!native) return;
     void getVersion()
       .then(async (version) => {
-        setAppVersion(version);
         const beta = /^1\.0\.0-beta\.(\d+(?:\.\d+)*)$/.exec(version);
         const alpha = /^(\d+\.\d+\.\d+)-alpha(?:\..*)?$/.exec(version);
-        const label = alpha ? `Alpha ${alpha[1]}` : beta ? `Beta ${beta[1]}` : version;
+        const label = version === "4.0.1" ? "4.0.1 monster" : alpha ? `Alpha ${alpha[1]}` : beta ? `Beta ${beta[1]}` : version;
         setVersionLabel(label);
         await getCurrentWindow().setTitle("atlas");
       })
@@ -139,7 +138,9 @@ function App() {
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [logLevel, setLogLevel] = useState("ALL");
   const [sortLatency, setSortLatency] = useState(true);
-  const protectionCheckRunning = useRef(false);
+  const protectionGeneration = useRef(0);
+  const protectionSchedule = useRef<ReturnType<typeof startProtectionChecks> | null>(null);
+  const diagnosticJob = useRef<Promise<void> | null>(null);
   const [availableUpdate, setAvailableUpdate] =
     useState<AvailableUpdate | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
@@ -155,7 +156,12 @@ function App() {
     detail: "Ожидаем состояние подключения.",
     checkedAt: 0,
   });
-  const [activeServer, setActiveServer] = useState<string | null>(null);
+  const [selectorServer, setSelectorServer] = useState<string | null>(null);
+  const activeEvidence = data?.recovery?.active;
+  const activeServer = data?.running
+    ? data.recovery?.switchedTo || selectorServer ||
+      (activeEvidence && activeEvidence.ageMs < 30000 ? activeEvidence.name : null) || null
+    : null;
   const refreshPending = useRef(false);
   const refresh = useCallback(async () => {
     if (refreshPending.current) return;
@@ -213,49 +219,63 @@ function App() {
     ? [
         data.running,
         data.status,
-        data.settings.defaultRoute,
-        data.settings.routingMode,
-        data.settings.tunStack,
-        data.settings.selected,
-        data.settings.selectedNodeId,
-        data.settings.dns.servers.join("|"),
-        data.settings.groups
-          .filter((group) => group.enabled)
-          .map((group) => `${group.id}:${group.route}:${group.rules.length}`)
-          .join("|"),
+        data.revision,
+        activeServer,
+        data.recovery?.networkEpoch,
+        data.recovery?.sessionId,
+        data.diagnosticEpoch,
       ].join(";")
     : "disconnected";
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    setProtectionChecking(false);
-    const pending = connectionProtection(data?.running ?? false, data?.status);
-    setProtection(pending ?? { secure: null, detail: "VPN подключён. Подготавливаем проверку защиты…", checkedAt: 0 });
-    const schedule = (ms: number) => { if (alive) timer = setTimeout(inspect, ms); };
-    const inspect = async () => {
-      if (!alive) return;
-      if (pending) {
-        setProtection(pending);
-        return;
-      }
-      if (protectionCheckRunning.current) { schedule(1000); return; }
-      protectionCheckRunning.current = true;
-      setProtectionChecking(true);
-      const retry = 5 * 60 * 1000;
+  async function inspectTraffic(generation: number) {
+    // A server change may overlap a previous probe. Never apply the old
+    // verdict to the new network, or run two full sets of probes at once.
+    if (diagnosticJob.current) await diagnosticJob.current;
+    if (generation !== protectionGeneration.current || diagnosticJob.current) return;
+    setProtectionChecking(true);
+    const job = (async () => {
       try {
-        const result = await request<ProtectionStatus>("protection_status");
-        if (alive) setProtection(previous => ({ ...result, lastConfirmedAt: result.secure === true ? result.checkedAt : previous.lastConfirmedAt }));
+        const result = await request<{checks: typeof checks; protection: ProtectionStatus}>("diagnostics", {includeProtection:true});
+        if (generation === protectionGeneration.current) {
+          setChecks(result.checks);
+          setProtection(result.protection);
+        }
       } catch (reason) {
-        if (alive) setProtection(previous => unavailableProtection(previous, reason));
+        if (generation === protectionGeneration.current) {
+          setChecks([]);
+          setProtection(previous => unavailableProtection(previous, reason));
+        }
       } finally {
-        protectionCheckRunning.current = false;
-        if (alive) setProtectionChecking(false);
-        schedule(retry);
+        if (generation === protectionGeneration.current) setProtectionChecking(false);
       }
+    })();
+    diagnosticJob.current = job;
+    try { await job; } finally { if (diagnosticJob.current === job) diagnosticJob.current = null; }
+  }
+  useEffect(() => {
+    const generation = ++protectionGeneration.current;
+    setProtectionChecking(false);
+    setChecks([]);
+    const pending = connectionProtection(data?.running ?? false, data?.status);
+    setProtection(pending ?? { secure: null, detail: "Ожидаем проверки защиты.", checkedAt: 0 });
+    const schedule = startProtectionChecks(pending === null, () => inspectTraffic(generation));
+    protectionSchedule.current = schedule;
+    return () => {
+      ++protectionGeneration.current;
+      schedule.stop();
+      protectionSchedule.current = null;
     };
-    const cancelInitial = afterConnectionReady(pending === null, () => { void inspect(); });
-    return () => { alive = false; cancelInitial(); if (timer !== undefined) clearTimeout(timer); };
   }, [protectionKey]);
+  useEffect(() => {
+    if (!protection.checkedAt) return;
+    const expiry = setTimeout(() => {
+      setChecks([]);
+      setProtection(previous => ({
+        secure: null, detail: "Срок действия результата проверки истёк.",
+        checkedAt: 0, lastConfirmedAt: previous.secure === true ? previous.checkedAt : previous.lastConfirmedAt,
+      }));
+    }, Math.max(0, protection.checkedAt * 1000 + PROTECTION_INTERVAL_MS - Date.now()));
+    return () => clearTimeout(expiry);
+  }, [protection.checkedAt]);
   useEffect(() => {
     setQuery("");
     if (page === "DNS" && data)
@@ -337,7 +357,9 @@ function App() {
     setUpdateStatus("downloading"); setUpdateProgress(0); setUpdateError("");
     let unlisten: UnlistenFn | undefined;
     try {
-      unlisten = await listen<{ stage: string; message?: string }>("atlas-update-progress", ({ payload }) => {
+      unlisten = await listen<{ stage: string; message?: string; percent?: number }>("atlas-update-progress", ({ payload }) => {
+        if (payload.stage === "downloading" && typeof payload.percent === "number" && Number.isInteger(payload.percent)
+            && payload.percent >= 0 && payload.percent <= 100 && payload.percent % 5 === 0) setUpdateProgress(payload.percent);
         if (payload.stage === "installing") { setUpdateProgress(100); setUpdateStatus("installing"); }
         if (payload.stage === "error" || payload.stage === "complete") {
           updateBusy.current = false; unlisten?.();
@@ -355,7 +377,15 @@ function App() {
   const subscriptions = allSubscriptions(s);
   const servers = subscriptions.flatMap((v) => v.servers);
   const connected = data?.running ?? false;
-  const recovering = connected && data?.recovery?.phase !== undefined && data.recovery.phase !== "CONNECTED_HEALTHY";
+  const phase = data?.recovery?.phase;
+  const indicator = connectionStatus(data, s?.selected === "AUTO" || s?.selected === "FAILOVER",
+    s?.routingMode === "direct", activeServer, activeServer ? latencies[activeServer] : undefined);
+  const transferStatus = s?.routingMode === "direct" ? "Прямой режим"
+    : !phase ? "Подключено" : phase === "CONNECTED_HEALTHY" ? "Передача через VPN подтверждена"
+    : phase === "WAITING_RETRY" || phase === "RECOVERY_FAILED" ? "Подтверждённый путь пока не найден"
+    : phase && ["DEGRADED", "SCANNING", "SWITCHING", "REFRESHING_SUBSCRIPTIONS", "RESCANNING"].includes(phase)
+      ? "Восстановление VPN" : "Подключено · проверяем передачу";
+  const recovering = connected && s?.routingMode !== "direct" && phase !== "CONNECTED_HEALTHY";
   const connecting = data?.status === "Connecting";
   const initializing = data?.status === "Initializing";
   const canDisconnect = connected || connecting || data?.guardActive || data?.desiredConnected;
@@ -406,7 +436,7 @@ function App() {
     if (!native) return;
     const polling = startLatencyPolling(()=>request<LatencySnapshot>("latency_state",{priority:document.visibilityState === "visible" ? visibleServerNames.current : []}), snapshot=>{
       setLatencies(matchingLatencies(snapshot,identitiesRef.current));
-      setActiveServer(snapshot.selected ?? null);
+      setSelectorServer(snapshot.selected ?? null);
       setTestingAll(snapshot.pending.length > 0);
     });
     latencyWake.current=()=>void polling.wake();
@@ -454,7 +484,7 @@ function App() {
           atlas<span className="brand-dot">.</span>
         </a>
         <div className="workspace">
-          <ActiveServer connected={connected} name={activeServer} latency={activeServer ? freshLatency(latencies[activeServer]) : undefined} poolHealth={poolHealth} />
+          <ActiveServer connected={connected} name={activeServer} status={indicator} />
           <button
             role="switch"
             aria-label="Подключение VPN"
@@ -536,17 +566,16 @@ function App() {
             Атлас <ChevronRight size={13} /> <strong>{pageNames[page]}</strong>
           </span>
           <span className="top-status">
-            <i className={connected ? "dot online" : "dot"} />
-            {recovering ? "Путь VPN не подтверждён" : connected ? "Подключено" : "Не подключено"}
+            <ConnectionIndicator status={indicator} />
           </span>
         </header>
         <main>
           {page === "Updates" && (
             <>
-              <div className="page-heading updates-page-heading"><h1>Обновления</h1></div>
+              {header("", "Обновления", "")}
               <section className="settings-section update-settings">
                 <h2>Текущая версия</h2>
-                <p>{versionLabel || "Версия недоступна"}{appVersion ? ` · ${appVersion}` : ""}</p>
+                <p>{versionLabel || "Версия недоступна"}</p>
                 <p>Автоматическая проверка при запуске и каждые 6 часов.</p>
                 <button
                   disabled={!native || updateCheckStatus === "checking" || updateStatus === "downloading" || updateStatus === "installing"}
@@ -575,13 +604,14 @@ function App() {
                   <strong>Доступно обновление Atlas {availableUpdate.version}</strong>
                   <p>
                     {updateStatus === "downloading"
-                      ? "Загрузка и проверка подписанного установщика…"
+                      ? (updateProgress === 100 ? "Загружено 100%. Проверяем подпись установщика…" : `Загрузка обновления: ${updateProgress}%`)
                       : updateStatus === "installing"
                         ? "Установка обновления…"
                         : updateError || "Можно скачать и установить новую версию."}
                   </p>
                   {(updateStatus === "downloading" || updateStatus === "installing") && (
-                    <div className="update-progress" aria-label={`Загрузка ${updateProgress}%`}>
+                    <div className="update-progress" role="progressbar" aria-label="Загрузка обновления"
+                      aria-valuemin={0} aria-valuemax={100} aria-valuenow={updateProgress}>
                       <span style={{ width: `${updateProgress}%` }} />
                     </div>
                   )}
@@ -601,6 +631,7 @@ function App() {
               </button>
             </section>
           )}
+          {page === "Rules" && s && header("", "Правила", "")}
           <RuleChecks
             revision={data?.revision}
             diagnosticEpoch={data?.diagnosticEpoch}
@@ -710,7 +741,7 @@ function App() {
                         )}
                       </button>
                       <div>
-                        <h2>{initializing ? "Подготовка сети…" : connecting ? "Подключение…" : data.status === "WaitingForNetwork" ? "Ожидание сети…" : data.status === "Stopping" ? "Отключение…" : connected ? (recovering ? "Путь VPN проверяется" : "Туннель запущен") : protectedPause ? "Защищённая пауза" : "Отключено"}</h2>
+                        <h2>{initializing ? "Подготовка сети…" : connecting ? "Подключение…" : data.status === "WaitingForNetwork" ? "Ожидание сети…" : data.status === "Stopping" ? "Отключение…" : connected ? transferStatus : protectedPause ? "Защищённая пауза" : "Отключено"}</h2>
                         <p>
                           {connected
                             ? protection.detail
@@ -718,6 +749,8 @@ function App() {
                               ? "VPN восстанавливается; прямой обход заблокирован. Нажмите «Отключить», чтобы вернуть обычную сеть."
                             : "Выберите сервер и подключитесь"}
                         </p>
+                        {recovering && data.recovery?.knownIngressHosts !== undefined && data.recovery.knownIngressHosts < 2 &&
+                          <p>В профилях нет двух известных разных точек входа VPN.</p>}
                       </div>
                       <button
                         className="primary connect-btn"
@@ -858,9 +891,7 @@ function App() {
                               : "Резервное переключение"}
                           </strong>
                           <small>
-                            {n === "AUTO" && s?.autoOptimize
-                              ? `Текущий: 10 с · все: 60 с · поиск выше ${s?.autoSearchPingMs ?? 150} мс`
-                              : `Резерв при потере ответа · текущий: 10 с · все: 60 с`}
+                            Текущий сервер — каждые 10 с · поиск выше {s?.autoSearchPingMs ?? 150} мс
                           </small>
                         </span>
                         {(s?.selectedNodeId ?? s?.selected) === n && <Check size={17} />}
@@ -1124,22 +1155,11 @@ function App() {
                   {header(
                     "NETWORK HEALTH",
                     "Проверьте соединение.",
-                    "Результаты реальных проверок ядра и HTTPS-доступности.",
+                    "",
                     <button
                       className="primary"
-                      disabled={busy}
-                      onClick={() =>
-                        run(async () => {
-                          setPendingOperations(count => count + 1);
-                          try {
-                            setChecks(await request("diagnostics"));
-                          } catch (e) {
-                            setError(String(e));
-                          } finally {
-                            setPendingOperations(count => Math.max(0, count - 1));
-                          }
-                        })
-                      }
+                      disabled={busy || protectionChecking}
+                      onClick={() => { void protectionSchedule.current?.checkNow(); }}
                     >
                       <Stethoscope size={16} />
                       Запустить проверку
@@ -1187,7 +1207,7 @@ function App() {
                           </div>
                           <span>
                             {c.ok === null
-                              ? "Не проверено"
+                              ? "Не подтверждено"
                               : c.ok
                                 ? "Успешно"
                                 : "Проблема"}
@@ -1323,20 +1343,15 @@ function App() {
                   </section>
                   <section className="settings-section">
                     <h2>Автопереключение</h2>
-                    <Toggle
-                      title="Оптимизировать работающий VPN"
-                      text="Разрешить переход на более быстрый сервер. Восстановление при отказе работает независимо."
-                      value={s.autoOptimize ?? false}
-                      onChange={(value) => run(() => save({ ...s, autoOptimize: value }))}
-                    />
                     <div className="setting-row">
                       <div>
                         <strong>Искать быстрее при пинге выше</strong>
-                        <p>Порог в мс для AUTO и FAILOVER. При отказе сервера замена ищется независимо от порога.</p>
+                        <p>Порог в мс для автоматического выбора и резервного переключения.</p>
                       </div>
                       <input
                         aria-label="Порог поиска более быстрого сервера, мс"
                         type="number" min={1} max={5000} step={1}
+                        onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
                         key={s.autoSearchPingMs ?? 150}
                         defaultValue={s.autoSearchPingMs ?? 150}
                         onBlur={(e) => {
@@ -1350,7 +1365,10 @@ function App() {
                         }}
                       />
                     </div>
-                    <p>Текущий сервер проверяется каждые 10 секунд, весь список — раз в минуту независимо от его состояния. Превышение порога запускает поиск замены, потеря ответа — восстановление без ожидания минутной проверки. Переключение требует подтверждения работоспособности замены; при потере ответа пауза между переключениями не применяется.</p>
+                    {connected && ["AUTO", "FAILOVER"].includes(s.selected) && s.routingMode !== "direct" &&
+                      data.recovery?.active?.name === activeServer && data.recovery?.active?.alive && data.recovery.active.ageMs < 30000 && data.recovery.active.delay != null &&
+                      <p>Последняя проверка службы — {data.recovery.active.delay} мс. Подтверждений превышения — {Math.min(data.recovery.active.slowSamples ?? 0, data.recovery.active.requiredSlowSamples ?? 3)} из {data.recovery.active.requiredSlowSamples ?? 3}.</p>}
+                    <p>В карточке сервера показан отдельный HTTP-замер. Для автовыбора служба каждые 10 секунд проверяет задержку, чередуя два HTTPS-адреса. После трёх подтверждений превышения она ищет сервер с задержкой в пределах порога включительно и проверяет передачу данных. Если замены нет, текущее соединение сохраняется. При тайм-ауте поиск начинается сразу.</p>
                   </section>
                   <section className="settings-section">
                     <h2>Запуск</h2>

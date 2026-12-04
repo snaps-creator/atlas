@@ -1,26 +1,54 @@
 import { describe, expect, it, vi } from "vitest";
-import { unavailableProtection, protectionLabel, connectionProtection, afterConnectionReady } from "./protection";
+import { unavailableProtection, protectionLabel, connectionProtection, startProtectionChecks } from "./protection";
 
-it("waits for Connected and cancels the delayed probe on disconnect", () => {
+it("starts after five seconds connected and repeats every five minutes", async () => {
   vi.useFakeTimers();
   try {
-    const inspect = vi.fn();
+    const inspect = vi.fn(async () => {});
     expect(connectionProtection(true, "Connecting")?.secure).toBeNull();
     expect(connectionProtection(false, "Connected")?.secure).toBe(false);
     expect(connectionProtection(true, "Connected")).toBeNull();
-    const cancelPending = afterConnectionReady(false, inspect);
+    const disconnected = startProtectionChecks(false, inspect);
     vi.advanceTimersByTime(6000);
     expect(inspect).not.toHaveBeenCalled();
-    cancelPending();
-    const cancel = afterConnectionReady(true, inspect);
+    disconnected.stop();
+    const cancelled = startProtectionChecks(true, inspect);
     vi.advanceTimersByTime(4999);
     expect(inspect).not.toHaveBeenCalled();
-    cancel();
+    cancelled.stop();
     vi.advanceTimersByTime(1);
     expect(inspect).not.toHaveBeenCalled();
-    afterConnectionReady(true, inspect);
-    vi.advanceTimersByTime(5000);
+    const connected = startProtectionChecks(true, inspect);
+    await vi.advanceTimersByTimeAsync(5000);
     expect(inspect).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(299999);
+    expect(inspect).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(inspect).toHaveBeenCalledTimes(2);
+    connected.stop();
+    await vi.advanceTimersByTimeAsync(300000);
+    expect(inspect).toHaveBeenCalledTimes(2);
+  } finally { vi.useRealTimers(); }
+});
+
+it("shares a manual check with the timer and stops a pending check from scheduling another", async () => {
+  vi.useFakeTimers();
+  try {
+    let finish!: () => void;
+    const inspect = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    const schedule = startProtectionChecks(true, inspect);
+    const first = schedule.checkNow();
+    await vi.advanceTimersByTimeAsync(6000);
+    await schedule.checkNow();
+    expect(inspect).toHaveBeenCalledTimes(1);
+    finish();
+    await first;
+    await vi.advanceTimersByTimeAsync(294000);
+    expect(inspect).toHaveBeenCalledTimes(2);
+    schedule.stop();
+    finish();
+    await vi.advanceTimersByTimeAsync(600000);
+    expect(inspect).toHaveBeenCalledTimes(2);
   } finally { vi.useRealTimers(); }
 });
 

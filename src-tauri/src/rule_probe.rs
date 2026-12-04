@@ -77,6 +77,22 @@ fn covered(s: &Settings, domain: &str, route: &Route) -> bool {
             })
         })
 }
+fn connection_route(connections: &serde_json::Value, domain: &str, source: std::net::SocketAddr) -> Option<Route> {
+    for connection in connections["connections"].as_array()? {
+        let meta = &connection["metadata"];
+        let port = meta["sourcePort"].as_u64().or_else(|| meta["sourcePort"].as_str()?.parse().ok());
+        if port != Some(u64::from(source.port())) ||
+            meta["sourceIP"].as_str().and_then(|ip| ip.parse().ok()) != Some(source.ip()) ||
+            !meta["host"].as_str().is_some_and(|v| v.trim_end_matches('.').eq_ignore_ascii_case(domain)) {
+            continue;
+        }
+        let chain = connection["chains"].as_array()?;
+        if chain.is_empty() { return None; }
+        if chain.iter().any(|v| matches!(v.as_str(), Some("REJECT" | "REJECT-DROP"))) { return Some(Route::Block); }
+        return Some(if chain.iter().any(|v| v.as_str() == Some("DIRECT")) { Route::Direct } else { Route::Proxy });
+    }
+    None
+}
 pub fn run(s: &Settings, client: ApiClient, rule: &Rule, route: &Route) -> Probe {
     let mut out = Probe {
         status: "waiting".into(),
@@ -101,20 +117,33 @@ pub fn run(s: &Settings, client: ApiClient, rule: &Rule, route: &Route) -> Probe
     if ["DOMAIN", "DOMAIN-SUFFIX"].contains(&r.kind.as_str()) {
         let target = format!("https://{}/", r.value);
         let started = Instant::now();
-        let response = reqwest::blocking::Client::builder()
+        let http = reqwest::blocking::Client::builder()
             .no_proxy()
-            .proxy(reqwest::Proxy::all("http://127.0.0.1:17890").unwrap())
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}",client.diagnostic_proxy_port())).unwrap())
             .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .and_then(|c| {
-                c.get(&target)
+            .build();
+        let response = match &http {
+            Ok(c) => c.get(&target)
                     .header("User-Agent", "Atlas-Rule-Check/1.0")
-                    .send()
-            });
+                    .send(),
+            Err(_) => {
+                out.status = "error".into();
+                out.detail = "Не удалось подготовить проверку HTTPS".into();
+                return out;
+            }
+        };
         out.delay = Some(started.elapsed().as_millis() as u64);
         match response {
             Ok(response) => {
+                // Observe the same TCP connection that returned this response,
+                // while its body and the proxy tunnel are still open.
+                let observed = response.extensions().get::<hyper_util::client::legacy::connect::HttpInfo>()
+                    .and_then(|info| {
+                        let source=info.local_addr();
+                        if !source.ip().is_loopback() { return None; }
+                        connection_route(&client.api("GET", "/connections", None).ok()?, &r.value, source)
+                    });
                 let status = response.status().as_u16();
                 let base = response.url().clone();
                 let location = response
@@ -152,6 +181,13 @@ pub fn run(s: &Settings, client: ApiClient, rule: &Rule, route: &Route) -> Probe
                         }
                         candidates.extend(resources(&body, &base));
                     }
+                }
+                if let Some(actual) = observed {
+                    let label = match actual { Route::Direct => "напрямую", Route::Proxy => "через VPN", Route::Block => "заблокирован" };
+                    out.detail.push_str(&format!(" · маршрут соединения: {label}"));
+                    if &actual != route { out.status = "warning".into(); out.detail.push_str(" · расходится с правилом"); }
+                } else {
+                    out.detail.push_str(" · маршрут соединения не подтверждён");
                 }
             }
             Err(e) => {
@@ -272,6 +308,43 @@ pub fn run(s: &Settings, client: ApiClient, rule: &Rule, route: &Route) -> Probe
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn proxy_response_exposes_the_source_socket_used_for_correlation() {
+        use std::io::{BufRead, BufReader, Write};
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = proxy.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, source) = proxy.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET http://site.test/ "));
+            while !line.trim().is_empty() {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+            source
+        });
+        let client = reqwest::blocking::Client::builder().no_proxy()
+            .proxy(reqwest::Proxy::all(format!("http://{endpoint}")).unwrap())
+            .timeout(Duration::from_secs(4)).build().unwrap();
+        let response = client.get("http://site.test/").send().unwrap();
+        let info = response.extensions().get::<hyper_util::client::legacy::connect::HttpInfo>().unwrap();
+        assert_eq!(info.local_addr(), server.join().unwrap());
+    }
+    #[test]
+    fn route_evidence_belongs_to_the_probe_connection() {
+        let source = "127.0.0.1:41001".parse().unwrap();
+        let connections = serde_json::json!({"connections":[
+            {"metadata":{"host":"site.test","sourceIP":"127.0.0.1","sourcePort":"41999"},"chains":["node","ATLAS"]},
+            {"metadata":{"host":"other.test","sourceIP":"127.0.0.1","sourcePort":"41001"},"chains":["node","ATLAS"]},
+            {"metadata":{"host":"SITE.TEST","sourceIP":"127.0.0.1","sourcePort":41001},"chains":["DIRECT"]}
+        ]});
+        assert_eq!(connection_route(&connections, "site.test", source), Some(Route::Direct));
+        assert_eq!(connection_route(&connections,"missing.test",source),None);
+        assert_eq!(connection_route(&connections,"site.test","127.0.0.2:41001".parse().unwrap()),None);
+    }
     #[test]
     fn only_resource_domains_not_external_links() {
         let base = url::Url::parse("https://site.test/").unwrap();

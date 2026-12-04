@@ -1,6 +1,6 @@
 //! Windows effects for the durable update supervisor. No SCM or user-data
 //! operation is inferred from a journal stage without inspecting Windows.
-use crate::{update_candidate::Candidate, update_service::{Service,Configuration},
+use crate::{update_candidate::Candidate, update_service::{Access,Service,Configuration},
     update_supervisor::{Platform,Point}, update_transaction::{Transaction,Version}};
 use std::{path::PathBuf, time::Duration};
 use serde::{Deserialize,Serialize};
@@ -67,7 +67,7 @@ impl Windows {
             if tx.journal.stage!=crate::update_transaction::Stage::Prepared {
                 return Err("Missing Windows snapshot for interrupted update".into());
             }
-            let service=if Service::exists()?{Some(Service::open(false)?.configuration()?)}else{None};
+            let service=if Service::exists()?{Some(Service::open(Access::Inspect)?.configuration()?)}else{None};
             if service.as_ref().map(|s|s.binary.as_str()).unwrap_or("")!=tx.journal.previous_service_path {
                 return Err("Installed service changed before update preparation".into());
             }
@@ -94,9 +94,9 @@ impl Windows {
     }
     // Validate all durable SCM fields before allowing a recovery start. Never
     // repair a foreign service by changing its ImagePath or account here.
-    fn configured_service(&self,version:&Version,writable:bool)->Result<Option<Service>,String>{
+    fn configured_service(&self,version:&Version,access:Access)->Result<Option<Service>,String>{
         if version.absent{return if Service::exists()?{Err("Rollback left a newly created Atlas service".into())}else{Ok(None)};}
-        let service=Service::open(writable)?;
+        let service=Service::open(access)?;
         let configuration=service.configuration()?;
         let expected=crate::update_service::command(&self.service_directory(version)?)?;
         if self.state.service.as_ref().is_some_and(|snapshot|configuration!=snapshot.with_binary(expected.clone())) || configuration.binary!=expected {
@@ -134,7 +134,7 @@ impl Platform for Windows {
     fn quiesce(&mut self,_:&Version)->Result<(),String>{
         self.desktop.take();
         self.service_pid=None;
-        if let Some(service)=&self.state.service {service.require_switch(&Service::open(false)?.configuration()?,&self.allowed()?)?;}
+        if let Some(service)=&self.state.service {service.require_switch(&Service::open(Access::Inspect)?.configuration()?,&self.allowed()?)?;}
         crate::maintenance::prepare_transaction(&self.roots())
     }
     fn inspect_network_baseline(&mut self)->Result<(),String>{
@@ -145,7 +145,7 @@ impl Platform for Windows {
         if self.state.service.is_none() && !Service::exists()? {
             crate::update_process::status(&self.path(version).join("Atlas.exe"),&["--install-service"],Duration::from_secs(30))?;
         }
-        let service=Service::open(true)?;
+        let service=Service::open(Access::Switch)?;
         service.stop(Duration::from_secs(30))?;
         let command=crate::update_service::command(&self.service_directory(version)?)?;
         if let Some(snapshot)=&self.state.service {service.switch(snapshot,&self.allowed()?,&command)?;}
@@ -154,7 +154,7 @@ impl Platform for Windows {
         Ok(())
     }
     fn inspect_service(&mut self,version:&Version)->Result<(),String>{
-        let Some(service)=self.configured_service(version,false)? else {return Ok(());};
+        let Some(service)=self.configured_service(version,Access::Inspect)? else {return Ok(());};
         let status=service.status()?;
         if status.dwCurrentState!=windows_sys::Win32::System::Services::SERVICE_RUNNING || status.dwProcessId==0 {
             return Err(format!("Active Atlas service is not running: state={}, pid={}, win32={}, service={}",status.dwCurrentState,status.dwProcessId,status.dwWin32ExitCode,status.dwServiceSpecificExitCode));
@@ -168,7 +168,7 @@ impl Platform for Windows {
         Ok(())
     }
     fn resume_service(&mut self,version:&Version)->Result<(),String>{
-        let Some(service)=self.configured_service(version,true)? else {return Ok(());};
+        let Some(service)=self.configured_service(version,Access::Resume)? else {return Ok(());};
         // start() preserves a running PID and waits through an idle STOP_PENDING.
         // Activation/health keep their stricter uninterrupted-PID checks.
         self.service_pid=Some(service.start(Duration::from_secs(30))?);
@@ -206,5 +206,100 @@ impl Platform for Windows {
             .map_err(|e|format!("Cannot restart restored Atlas: {e}"))?;
         Ok(())
     }
-    fn committed(&mut self){if let Some(desktop)=&mut self.desktop{desktop.commit();}}
+    fn committed(&mut self){
+        if let Some(desktop)=&mut self.desktop{desktop.commit();}
+        // The durable pointer now selects the new desktop. Keep existing firewall
+        // consent attached to that executable, including custom scopes and disabled rules.
+        repair_lan_firewall(&self.root, &self.candidate);
+    }
+}
+
+pub fn repair_lan_firewall(root: &std::path::Path, version: &Version) {
+    let target = root.join("versions").join(&version.id).join("Atlas.exe");
+    if let Err(error) = rebind_lan_firewall(root, &target) {
+        crate::update_launcher::record_failure(&format!("Atlas LAN firewall: {error}"));
+    }
+    if version.build == env!("ATLAS_BUILD_ID") {
+        if let Err(error) = seed_office_firewall(&target) {
+            crate::update_launcher::record_failure(&format!("Atlas office LAN firewall: {error}"));
+        }
+    }
+}
+
+fn seed_office_firewall(desktop: &std::path::Path) -> Result<(), String> {
+    use std::{os::windows::process::CommandExt, process::{Command, Stdio}, time::Instant};
+    let preset = option_env!("ATLAS_LAN_TRUST_PRESET").unwrap_or("").trim();
+    if preset.is_empty() || crate::lan_trust::saved()?.is_some() { return Ok(()); }
+    let values = preset.split(',').map(str::to_owned).collect::<Vec<_>>();
+    let encoded = crate::lan_trust::encoded_script(desktop, &values, true)?;
+    let mut child = Command::new(crate::lan_trust::powershell()?).creation_flags(0x08000000)
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return if status.success() { Ok(()) } else { Err(format!("Office IPv4 firewall update failed ({status})")) };
+        }
+        if Instant::now() >= deadline {
+            // Windows may still be committing its rules. Let the serialized operation finish.
+            return Err("Windows Firewall is still applying the office scope in the background".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn owns_firewall_program(root: &std::path::Path, program: &str) -> bool {
+    let root = root.to_string_lossy().trim_start_matches(r"\\?\").replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let program = program.trim_start_matches(r"\\?\").replace('/', "\\").to_lowercase();
+    if program == format!(r"{root}\atlas.exe") { return true; }
+    let Some(relative) = program.strip_prefix(&format!(r"{root}\versions\")) else {return false;};
+    let Some((id, file)) = relative.split_once('\\') else {return false;};
+    file == "atlas.exe" && !id.is_empty() && id != "." && id != ".." &&
+        id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+}
+
+fn rebind_lan_firewall(root: &std::path::Path, target: &std::path::Path) -> windows_api::core::Result<()> {
+    use windows_api::{core::BSTR, Win32::{System::Com::*, NetworkManagement::WindowsFirewall::*}};
+    let target_path = target.to_string_lossy();
+    let target = target_path.trim_start_matches(r"\\?\");
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // A caller may already have initialized this thread with a different apartment.
+        if initialized.is_err() && initialized.0 as u32 != 0x80010106 { initialized.ok()?; }
+        let result = (|| {
+            let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)?;
+            let rules = policy.Rules()?;
+            for name in ["Atlas LAN diagnostics", "Atlas LAN discovery",
+                         "Atlas trusted LAN diagnostics", "Atlas trusted LAN discovery"] {
+                let rule = match rules.Item(&BSTR::from(name)) {
+                    Ok(rule) => rule,
+                    Err(e) if e.code().0 as u32 == 0x80070002 => continue,
+                    Err(e) => return Err(e),
+                };
+                let current = rule.ApplicationName()?.to_string();
+                if owns_firewall_program(root, &current) && !current.eq_ignore_ascii_case(&target) {
+                    rule.SetApplicationName(&BSTR::from(target))?;
+                }
+            }
+            Ok(())
+        })();
+        if initialized.is_ok() {CoUninitialize();}
+        result
+    }
+}
+
+#[cfg(test)]
+mod lan_firewall_tests {
+    #[test]
+    fn only_installed_desktops_can_transfer_lan_consent() {
+        use super::owns_firewall_program;
+        let root = std::path::Path::new(r"C:\Program Files\Atlas");
+        for file in [r"C:\Program Files\Atlas\Atlas.exe",r"c:\program files\atlas\versions\3.3.1-abc\Atlas.exe"] {
+            assert!(owns_firewall_program(root,file));
+        }
+        for file in [r"C:\Program Files\Atlas2\Atlas.exe", r"C:\Program Files\Atlas\versions\..\Atlas.exe",
+                     r"C:\Program Files\Atlas\versions\3.3.1-abc\Other.exe", r"C:\Other\Atlas.exe"] {
+            assert!(!owns_firewall_program(root,file));
+        }
+    }
 }

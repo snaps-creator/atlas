@@ -1,6 +1,50 @@
 // Read-only verification of bytes extracted from NSIS against its actual inputs.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 function hash(file){const fd=fs.openSync(file,'r'),buffer=Buffer.alloc(1024*1024),h=crypto.createHash('sha256');try{let n;while((n=fs.readSync(fd,buffer,0,buffer.length,null))>0)h.update(buffer.subarray(0,n));return h.digest('hex');}finally{fs.closeSync(fd);}}
+function verifyCefRuntime(payload) {
+  const pins = require('./cef-runtime-windows-x64.lock.json');
+  const cargoLock = fs.readFileSync(path.join(__dirname, '../src-tauri/Cargo.lock'), 'utf8');
+  const packages = cargoLock.split(/^\[\[package\]\]\r?$/m);
+  const distribution = pins.cefVersion.split('+')[0];
+  for (const crate of ['cef', 'cef-dll-sys']) {
+    const entries = packages.filter(entry => entry.split(/\r?\n/).includes(`name = "${crate}"`));
+    const version = entries.length === 1 && /^version = "([^"]+)"\r?$/m.exec(entries[0])?.[1];
+    if (!version || version.split('+')[1] !== distribution) {
+      throw Error(`CEF runtime ${distribution} does not match ${crate} in Cargo.lock`);
+    }
+  }
+
+  const required = Object.keys(pins.files).filter(name => !name.includes('/'));
+  const localeDir = path.join(payload, 'locales');
+  const locales = fs.readdirSync(localeDir, {withFileTypes: true});
+  const supplied = new Set();
+  for (const locale of locales) {
+    const name = 'locales/' + locale.name;
+    if (!locale.isFile() || !Object.hasOwn(pins.files, name)) {
+      throw Error('Unrecognized CEF locale: ' + name);
+    }
+    supplied.add(name);
+  }
+  // Tauri may bundle only selected languages. Preserve the complete default
+  // en-US family and verify every additional locale actually distributed.
+  for (const name of Object.keys(pins.files)) {
+    if (/^locales\/en-US(?:_|\.)/.test(name) && !supplied.has(name)) {
+      throw Error('CEF runtime member missing: ' + name);
+    }
+  }
+  for (const name of [...required, ...supplied]) {
+    const file = path.join(payload, name);
+    if (!fs.lstatSync(file, {throwIfNoEntry: false})?.isFile()) {
+      throw Error('CEF runtime member missing: ' + name);
+    }
+    if (hash(file) !== pins.files[name]) {
+      throw Error('CEF runtime differs from pinned SDK distribution: ' + name);
+    }
+    if (name.endsWith('.dll')) pe(file);
+  }
+  return {version: pins.cefVersion, distributionSha256: pins.archiveSha256,
+    runtimeFiles: required.length, localeFiles: supplied.size};
+}
 function nsisStage(source){
   // tauri-utils 3.0.0-alpha.1 platform.rs documents this bundler patch. Reproduce
   // only this exact input->output transformation; never normalize extracted bytes.
@@ -41,7 +85,21 @@ function verify({nsis,extracted,version,requireUpdater=true}){
   for(const [relative,source] of map){const file=path.join(extracted,relative),sourceHash=hash(source),extractedHash=hash(file);const stage=relative==='Atlas.exe'?nsisStage(source):{sha256:sourceHash,patch:null};if(stage.sha256!==extractedHash)throw Error('Packaged bytes differ: '+relative);files.push({path:relative,source,size:fs.statSync(file).size,sourceSha256:sourceHash,stagedSha256:stage.sha256,bundlePatch:stage.patch,extractedSha256:extractedHash,...(/\.(exe|dll)$/i.test(relative)?{pe:pe(file)}:{})});}
   const plugins=inventory(path.join(extracted,'$PLUGINSDIR')).filter(p=>p.endsWith('AtlasMaintenance.exe'));
   if(plugins.length!==1||hash(path.join(extracted,'$PLUGINSDIR',plugins[0]))!==hash(map.get('AtlasMaintenance.exe')))throw Error('Preinstall helper differs from installed helper');
-  return {schema:1,version,verified:true,nsisSha256:hash(nsis),files,serviceCopy:{source:'Atlas.exe',destination:'Atlas.Service.exe',sha256:hash(path.join(extracted,'Atlas.exe')),installedCopy:'NOT_EXECUTED'}};
+  return {schema:1,version,verified:true,nsisSha256:hash(nsis),cef:verifyCefRuntime(extracted),files,serviceCopy:{source:'Atlas.exe',destination:'Atlas.Service.exe',sha256:hash(path.join(extracted,'Atlas.exe')),installedCopy:'NOT_EXECUTED'}};
 }
-module.exports={hash,pe,verify};
-if(require.main===module){try{const [nsis,extracted,version,output]=process.argv.slice(2);const evidence=verify({nsis,extracted,version});fs.writeFileSync(output,JSON.stringify(evidence,null,2)+'\n');console.log(`Verified ${evidence.files.length} package files`);}catch(e){console.error(e.message);process.exitCode=1;}}
+module.exports={hash,pe,verify,verifyCefRuntime};
+if (require.main === module) {
+  try {
+    const [nsis, extracted, version, output] = process.argv.slice(2);
+    if (nsis === '--cef-runtime') {
+      console.log(JSON.stringify(verifyCefRuntime(extracted)));
+    } else {
+      const evidence = verify({nsis, extracted, version});
+      fs.writeFileSync(output, JSON.stringify(evidence, null, 2) + '\n');
+      console.log(`Verified ${evidence.files.length} package files`);
+    }
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}

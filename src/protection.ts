@@ -13,17 +13,38 @@ export function connectionProtection(running: boolean, status?: string): Protect
     checkedAt: 0 };
 }
 
-export function afterConnectionReady(ready: boolean, inspect: () => void): () => void {
-  // A local controller becomes ready before all initial network activity settles.
-  const timer = ready ? setTimeout(inspect, 5000) : undefined;
-  return () => clearTimeout(timer);
+export const PROTECTION_INTERVAL_MS = 5 * 60 * 1000;
+
+export function startProtectionChecks(connected: boolean, inspect: () => Promise<void>) {
+  let stopped = false;
+  let running = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  async function checkNow() {
+    if (stopped || running) return;
+    clearTimeout(timer);
+    running = true;
+    const nextCheck = Date.now() + PROTECTION_INTERVAL_MS;
+    try {
+      await inspect();
+    } finally {
+      running = false;
+      if (connected && !stopped) {
+        timer = setTimeout(checkNow, Math.max(0, nextCheck - Date.now()));
+      }
+    }
+  }
+
+  // Give the newly connected local controller time to finish starting.
+  if (connected) timer = setTimeout(checkNow, 5000);
+  return { checkNow, stop() { stopped = true; clearTimeout(timer); } };
 }
 
 export function unavailableProtection(previous: ProtectionStatus, reason: unknown): ProtectionStatus {
   const busy = String(reason).includes("занят");
   return {
     secure: null,
-    detail: busy ? "Проверка временно недоступна. Повторяем автоматически." : `Не удалось выполнить проверку: ${String(reason)}`,
+    detail: busy ? "Проверка временно недоступна. Повторите её в диагностике." : `Не удалось выполнить проверку: ${String(reason)}`,
     checkedAt: 0,
     lastConfirmedAt: previous.secure === true ? previous.checkedAt : previous.lastConfirmedAt,
   };
