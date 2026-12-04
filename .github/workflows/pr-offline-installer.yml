@@ -34,11 +34,13 @@ jobs:
           ./scripts/build-release-installer.ps1 -Clean -TargetDirectory t/offline -OutputDirectory artifacts/offline
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
           "version=$version" >> $env:GITHUB_OUTPUT
-      - name: Verify packaged application
+      - name: Start the application from the verified installer payload
         shell: pwsh
-        env:
-          ATLAS_VERSION: ${{ steps.build.outputs.version }}
-        run: ./scripts/test-packaged-installer.ps1 -Installer "artifacts/offline/Atlas-Setup-$env:ATLAS_VERSION.exe"
+        run: |
+          $extracted = @(Get-ChildItem -LiteralPath artifacts/offline/verification -Directory -Filter 'extracted-*')
+          if ($extracted.Count -ne 1) { throw 'Expected exactly one verified package' }
+          $exe = Join-Path $extracted[0].FullName '$PLUGINSDIR/payload/Atlas.exe'
+          ./scripts/test-ui-startup.ps1 -Executable $exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Atlas-Offline-${{ steps.build.outputs.version }}-Windows-x64
