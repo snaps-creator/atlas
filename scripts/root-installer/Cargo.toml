@@ -1,6 +1,6 @@
 [package]
 name = "atlas-setup-host"
-version = "4.0.1"
+version = "4.1.2"
 edition = "2021"
 [[bin]]
 name = "AtlasSetupHost"

@@ -92,7 +92,7 @@ function App() {
       .then(async (version) => {
         const beta = /^1\.0\.0-beta\.(\d+(?:\.\d+)*)$/.exec(version);
         const alpha = /^(\d+\.\d+\.\d+)-alpha(?:\..*)?$/.exec(version);
-        const label = version === "4.0.1" ? "4.0.1 monster" : alpha ? `Alpha ${alpha[1]}` : beta ? `Beta ${beta[1]}` : version;
+        const label = alpha ? `Alpha ${alpha[1]}` : beta ? `Beta ${beta[1]}` : version;
         setVersionLabel(label);
         await getCurrentWindow().setTitle("atlas");
       })

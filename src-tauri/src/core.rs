@@ -484,6 +484,16 @@ impl Core {
         let next_xray=prepared.map(|p|p.start_logged(self.logs.clone())).transpose()?;
         let old = self.directory.join("last-working.yaml");
         let previous = std::fs::read(&old).map_err(|e| format!("Не удалось сохранить конфигурацию для отката: {e}"))?;
+        // Avoid retaining a real LAN address after DIRECT -> VPN or the
+        // synthetic address in the opposite direction. Never flush for
+        // unrelated reloads, probes, or selector-only changes.
+        let reset_dns = if s.mode == "tun" && self.elevated {
+            let old_doc: Value = serde_yaml::from_slice(&previous).map_err(|e| e.to_string())?;
+            let next_doc: Value = serde_yaml::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            old_doc["rule-providers"] != next_doc["rule-providers"]
+                || old_doc["dns"]["fake-ip-filter"] != next_doc["dns"]["fake-ip-filter"]
+        } else { false };
         let selectors = self.api("GET", "/proxies", None)?;
         let selected = selectors["proxies"]["ATLAS"]["now"]
             .as_str().ok_or("Не удалось сохранить выбранный сервер для отката")?.to_owned();
@@ -500,6 +510,7 @@ impl Core {
                     Ok(config)
                 }
             }).and_then(|_| {
+                if reset_dns { crate::session_cleanup::flush_dns()?; }
                 self.probes.lock().unwrap().configure(s);
                 verify(self, false)
             }).and_then(|_| self.commit(&path));
@@ -521,6 +532,7 @@ impl Core {
                     || self.api("GET", "/proxies/ATLAS", None)?["now"] != selected {
                     return Err("Ядро не подтвердило восстановление конфигурации и сервера".to_owned());
                 }
+                if reset_dns { crate::session_cleanup::flush_dns()?; }
                 self.probes.lock().unwrap().restore(previous_probe_nodes.clone());
                 verify(self, true)?;
                 std::fs::write(self.directory.join("current.yaml"), &previous).map_err(|e| e.to_string())?;
