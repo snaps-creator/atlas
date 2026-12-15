@@ -146,11 +146,11 @@ pub fn validate(rule: &Rule) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn compile(settings: &Settings) -> Result<Vec<String>, String> {
+// DNS and routing must consume the same normalized, conflict-checked order.
+pub(crate) fn ordered(settings: &Settings) -> Result<Vec<(Rule, Route)>, String> {
     if !(1..=2).contains(&settings.rules_semantics_version) {
         return Err("Неподдерживаемая версия семантики правил".into());
     }
-    let mut result = vec![];
     let mut unique: BTreeMap<String, (Rule, Route)> = BTreeMap::new();
     for g in settings.groups.iter().filter(|g| g.enabled) {
         for r in &g.rules {
@@ -179,7 +179,11 @@ pub fn compile(settings: &Settings) -> Result<Vec<String>, String> {
                 .cmp(&(route_priority(&b.1), specificity(&b.0)))
         });
     }
-    for (r, route) in entries {
+    Ok(entries)
+}
+pub fn compile(settings: &Settings) -> Result<Vec<String>, String> {
+    let mut result = vec![];
+    for (r, route) in ordered(settings)? {
         if r.kind == "PROCESS-DOMAIN" {
             let (process, domain) = r.value.split_once('|').unwrap();
             result.push(format!(

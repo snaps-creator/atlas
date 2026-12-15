@@ -1,7 +1,7 @@
 {
-  "version": "4.0.1",
-  "exeSha256": "e510d4a3652e69a16423a612a79de1578c47049bdab86ee3abd01214bb8646ec",
-  "helperSha256": "a1e7aa3d2e8987d74132b152034d010134db9d9d716e6b201da081612226e0d0",
+  "version": "4.1.2",
+  "exeSha256": "f147f6f0360ea01071c1b43e4f6ba2d5ba58c149758be08e0717d3d3f7173cdd",
+  "helperSha256": "d2d917c40b9d4fd2b390c2cbf3b2b9c021cebe3a7d99079c533c18daf61b3ca9",
   "sources": [
     {
       "path": "scripts/build-root-installer.ps1",
@@ -17,11 +17,11 @@
     },
     {
       "path": "scripts/root-installer/Cargo.lock",
-      "sha256": "784d2c8012c45bd688c6d5f9e034d7b991219e30091df1e1ed2fa7bde00a3d95"
+      "sha256": "cddfd65d5fb6a770c0725247985501344341edeeffacf25ed020990c4e1360fe"
     },
     {
       "path": "scripts/root-installer/Cargo.toml",
-      "sha256": "57a01956bfd11baf3a6d2bb1d4b216d470b8879054033cd88c1c3882f49461e6"
+      "sha256": "6161363d13521c9e469815b03c8e18df01e228d048f3b06517154461cf6ec150"
     },
     {
       "path": "scripts/root-installer/Program.cs",
@@ -146,8 +146,8 @@
     },
     {
       "path": "src-tauri/tauri.conf.json",
-      "sha256": "016cdaea1a35e9b039bad2a92db8df525e6b86842ee05fe1498745a79ab32d69",
-      "embeddedSha256": "016cdaea1a35e9b039bad2a92db8df525e6b86842ee05fe1498745a79ab32d69"
+      "sha256": "d318b245dcb67f8abce61f0c7e5974f993318d853b2bddeaa7f2e8b3b3886dc2",
+      "embeddedSha256": "d318b245dcb67f8abce61f0c7e5974f993318d853b2bddeaa7f2e8b3b3886dc2"
     },
     {
       "path": "src-tauri/testdata/update-crypto.json",

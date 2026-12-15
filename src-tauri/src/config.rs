@@ -1,5 +1,7 @@
 use crate::{model::*, rules};
 use serde_json::{json, Value};
+#[path = "direct_dns.rs"]
+mod direct_dns;
 /// Compare only generated network settings, ignoring the selector's initial order.
 /// UI preferences must never cause TUN reconfiguration.
 pub fn same_network_config(previous: &Settings, next: &Settings) -> bool {
@@ -155,7 +157,8 @@ pub(crate) fn generate_with_probe(s: &Settings, secret: &str, probe: Option<&cra
             json!(["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]);
         doc["dns"]["default-nameserver"] =
             json!(["1.1.1.1", "8.8.8.8"]);
-        // Capture all destinations; DIRECT/PROXY/REJECT are decided inside the core.
+        // Public destinations remain protected. A real LAN answer uses the
+        // existing LAN exclusions without weakening the public route guard.
         // Preserve the user's default route rather than replacing MATCH unconditionally.
         doc["tun"]["disable-icmp-forwarding"] = json!(true);
         // DIRECT must remain usable when the selected VPN cannot connect.
@@ -164,6 +167,7 @@ pub(crate) fn generate_with_probe(s: &Settings, secret: &str, probe: Option<&cra
             .map(|server| format!("{}#DIRECT", server.split('#').next().unwrap()))
             .collect::<Vec<_>>());
         doc["dns"]["direct-nameserver-follow-policy"] = json!(false);
+        direct_dns::configure(s, &mut doc)?;
         let rules = doc["rules"].as_array_mut().unwrap();
         if !s.dns.ipv6 {
             rules.insert(0, json!("IP-CIDR6,::/0,REJECT,no-resolve"));
